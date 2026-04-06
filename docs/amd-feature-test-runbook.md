@@ -666,6 +666,7 @@ for conc in [1, 4, 8]:
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
+| **EP8+DPA `running=4` / decode stall (transfer-req=26)** | `_reserve_disaggregation_bootstrap_port()` releases its socket immediately after reserving a port. OS reassigns the port before SGLang's bootstrap server binds, making it unreachable cross-node. All decode requests stall in pending queue. | **Fixed** in `args.py`: keep sentinel socket with `SO_REUSEADDR` until `Engine` creation; `init_llm.py` calls `release_bootstrap_port()` right before `sgl.Engine()`. Use fixed port 30001 in `models.yaml`. See [perf-optimization-plan.md](perf-optimization-plan.md). |
 | DEP8 decode crashes with `NCCL error: unhandled cuda error` | `MORI_DISABLE_AUTO_XGMI=1` prevents MoRI from using XGMI for intra-node EP A2A communication | **Do NOT set `MORI_DISABLE_AUTO_XGMI=1`** for EP/DP configs. InferenceX does not set it. |
 | **DEP8 decode OOM during CUDA graph capture** | Stale docker containers hold GPU VRAM. DEP8 with `dp-size=8` needs ~216 GB/GPU; residual VRAM from old containers causes OOM at graph capture. | **Always `docker rm -f $(docker ps -aq)` on ALL nodes before DEP8 benchmarks.** Verify with `amd-smi monitor --gpu all` — VRAM should be < 5 GB before launching. |
 | **DEP8 decode `RuntimeError: unknown parameter type`** | Secondary crash after OOM corrupts DP-attention state. The `all_gather` in `scheduler_dp_attn_mixin.py:93` fails because some DP workers died from OOM. | Fix the OOM first (clean stale containers). If OOM is resolved, this error disappears. |
@@ -767,6 +768,8 @@ done
 
 ## EP/DP-Attn (DEP8) Configuration Reference
 
+> **Deep dive**: See [Performance Optimization Plan](perf-optimization-plan.md) for the full root cause analysis of the EP8+DPA running=4 bottleneck, bootstrap port race fix, GIL elimination experiment, and concurrency sweep results.
+
 InferenceX uses EP/DP-Attn for high-throughput disaggregated serving of MoE models. Key configuration:
 
 ### Required Environment Variables (from InferenceX `env.sh`)
@@ -864,6 +867,8 @@ python3 -m dynamo.frontend --http-port 8000 --router-mode round-robin
 | **RIXL UCX `ibv_reg_mr` EINVAL on ionic** | UCT hardcodes `IBV_ACCESS_REMOTE_ATOMIC`; ionic rejects | Vendor-aware UCX 1.12 build: strip for `vendor_id==0x1dd8` only. Deploy `ucx-1.12/build_ionic/libuct_ib.so` | **Fixed** |
 | **RIXL cross-subnet device selection** | UCX picks mismatched-subnet ionic devices | `_get_ionic_device_subnet_map()` in `nixl_rocm_staging.py` | **Fixed** |
 | **RIXL bootstrap `Connection refused`** | `sglang_router --prefill 127.0.0.1` → decode can't reach prefill port 8998 | Use real IP: `--prefill http://<REAL_IP>:8000` | **Fixed** |
+| **EP8+DPA bootstrap port race** | `_reserve_disaggregation_bootstrap_port()` releases socket before `sgl.Engine()` binds — OS steals port → decode stalls at `running=4` | Keep sentinel socket with `SO_REUSEADDR`; `release_bootstrap_port()` right before engine init. See [perf-optimization-plan.md](perf-optimization-plan.md) | **Fixed** |
+| **PrefillRouter phase barrier** | `record_worker_full` reads `self.phase()` under `Semaphore(1)`, blocking parallel prefill/decode dispatch | Replaced with phase-independent `record_prefill_worker` / `record_decode_worker` methods (~10% throughput improvement) | **Fixed** |
 | aiter JIT ~135s | First inference triggers HIP kernel JIT | Warmup request; allow 10+ min | **Expected** |
 | CUDA graph capture ~120s | SGLang graph capture for batch sizes 1–512 | Expected on ROCm; just wait | **Expected** |
 | **Mooncake RDMA throughput < MoRI** | Chunked MR overhead (~2.8s TTFT) + single ionic device | Known limitation; MoRI is recommended for MI355X production | **Known** |

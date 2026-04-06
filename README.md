@@ -165,7 +165,7 @@ Dynamo runs on AMD Instinct MI300X/MI355X GPUs via ROCm. All four core features 
 |---------|------------------|
 | **KV Router** | 4.35x TTFT improvement at c=32 |
 | **KVBM Multi-turn** | 2.17–3.34x TTFT improvement |
-| **Disaggregated Serving** | 7.4 req/s, 475 tok/s (DSV3 671B via MoRI RDMA) |
+| **Disaggregated Serving** | 16011 tok/s (DSR1 EP8+DPA, 3 nodes) · 475 tok/s (DSV3 TP8 MoRI) |
 | **Dynamic Planner** | 8/8 tests passed, virtual mode validated |
 
 ### Quick Start (AMD)
@@ -196,11 +196,11 @@ python3 -m sglang.launch_server \
 | **Tool Calling** | ✅ hermes parser (model-dependent) | — |
 | **Streaming** | ✅ 21 SSE chunks | ✅ |
 | **Speculative Decoding** | ✅ EAGLE/NGRAM supported | — |
-| **Multimodal** | ✅ Qwen2.5-VL-7B image description | — |
+| **Multimodal** | ✅ Qwen3-VL-2B image description | — |
 | **LoRA** | ✅ 25 LoRA CLI args available | — |
 | **Request Migration** | ✅ 301 SSE chunks after worker kill | — |
 
-**Tested models**: DeepSeek-V3 (671B MoE, FP8, TP=8), Qwen2.5-VL-7B-Instruct (VL), Qwen3-Embedding-4B, Qwen2.5-0.5B-Instruct (TP=1)
+**Tested models**: DeepSeek-R1 (671B MoE, FP8, EP8+DPA), DeepSeek-V3 (671B MoE, FP8, TP=8), Qwen3-VL-2B-Instruct (VL), Qwen3-0.6B (TP=1)
 
 ### Disaggregated Serving on AMD — Three RDMA Backends
 
@@ -232,9 +232,10 @@ Prefill Node                          Decode Node
 | **[System Design](docs/amd-system-design.md)** | Architecture diagrams, additive change strategy |
 | **[Performance Report](docs/amd-performance-report.md)** | 20 benchmarks across 6 MI355X nodes |
 | **[Test Plan](docs/amd-test-plan.md)** | 195+ tests passing, CI matrix for Python 3.10 + 3.12 |
-| **[Feature Test Runbook](docs/amd-feature-test-runbook.md)** | 11 manual feature tests + troubleshooting guide |
+| **[Feature Test Runbook](docs/amd-feature-test-runbook.md)** | 15 manual feature tests + troubleshooting guide |
 | **[Ionic RDMA Fix Guide](docs/ionic-rdma-fixes.md)** | All ionic RDMA issues, cross-backend fixes, preflight checks |
 | **[Adaptation Review](docs/amd-adaptation-review-report.md)** | Code review of ROCm adaptations: scope, inventory, status |
+| **[Performance Optimization](docs/perf-optimization-plan.md)** | EP8+DPA running=4 root cause analysis + bootstrap port fix |
 | **[InferenceX Benchmarks](benchmarks/inferencex/README.md)** | Reproduce and compare with InferenceX official results |
 
 > **Branch**: [`amd-dynamo`](https://github.com/JohnQinAMD/dynamo/tree/amd-dynamo) — 99.4% additive (no upstream code removed), upstream-rebaseable.
