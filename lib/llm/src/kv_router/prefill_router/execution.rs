@@ -110,6 +110,7 @@ impl PrefillRouter {
                 bootstrap_host: host,
                 bootstrap_port: port,
                 bootstrap_room,
+                prefill_dp_rank: Some(dp_rank),
             },
         }
     }
@@ -118,16 +119,12 @@ impl PrefillRouter {
     ///
     /// Uses direct routing to target_worker when specified (for non-KV modes with bootstrap optimization).
     ///
-    /// If `phase_transition_permit` is provided, it is dropped immediately after routing completes,
-    /// allowing subsequent `set_phase` calls to proceed. This preserves the current synchronization:
-    /// the prefill route must finish `record_worker_full` before the phase can change to Decode.
-    ///
     /// Returns (PrefillResult, Option<(worker_id, dp_rank)>).
     pub(super) async fn execute_prefill(
         router: Option<InnerPrefillRouter>,
         request: SingleIn<PreprocessedRequest>,
         target_worker: Option<u64>,
-        phase_transition_permit: Option<OwnedSemaphorePermit>,
+        _phase_transition_permit: Option<OwnedSemaphorePermit>,
     ) -> Result<(PrefillResult, Option<(u64, u32)>), PrefillError> {
         let router = router.ok_or(PrefillError::NotActivated)?;
         let mut prefill_response = router
@@ -139,10 +136,6 @@ impl PrefillRouter {
                     Some(e.into()),
                 )
             })?;
-
-        // Release the phase barrier now that routing completed and record_worker_full already ran.
-        // Decode may proceed without waiting for prefill output streaming to finish.
-        drop(phase_transition_permit);
 
         let Some(first_output) = prefill_response.next().await else {
             return Err(PrefillError::PrefillError(
@@ -215,28 +208,20 @@ impl PrefillRouter {
     ///
     /// Uses direct routing to target_worker when specified (for non-KV modes with bootstrap optimization).
     ///
-    /// The `phase_transition_permit` is passed to the spawned task and released after routing
-    /// completes, allowing the main task's `set_phase(Decode)` to proceed.
+    /// No phase barrier is needed: push_router uses phase-independent
+    /// record_prefill_worker/record_decode_worker methods, so prefill and decode
+    /// routing can proceed in parallel without worker ID mis-attribution.
     pub(super) fn spawn_prefill_task(
         &self,
         prefill_request: SingleIn<PreprocessedRequest>,
         target_worker: Option<u64>,
-        phase_transition_permit: OwnedSemaphorePermit,
     ) {
         let router = self.prefill_router.get().cloned();
-        // Capture current span to propagate trace context to the spawned task
         let span = tracing::Span::current();
 
         tokio::spawn(
             async move {
-                match Self::execute_prefill(
-                    router,
-                    prefill_request,
-                    target_worker,
-                    Some(phase_transition_permit),
-                )
-                .await
-                {
+                match Self::execute_prefill(router, prefill_request, target_worker, None).await {
                     Ok(_) => {
                         tracing::debug!("Prefill background task completed");
                     }

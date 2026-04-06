@@ -78,6 +78,11 @@ pub struct BootstrapInfo {
 
     /// Unique room ID for this request's KV transfer session
     pub bootstrap_room: u64,
+
+    /// The prefill worker's DP rank that will process this request.
+    /// Decode uses this to connect KV receiver to the correct prefill TP ports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_dp_rank: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

@@ -137,6 +137,11 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             routing = request.get("routing") or {}
             dp_rank = routing.get("dp_rank")
 
+            # prefill_dp_rank tells decode which prefill DP rank has the KV.
+            # Without this, decode infers bootstrap_room % dp_size which is
+            # wrong when PrefillRouter routes independently of bootstrap_room.
+            prefill_dp_rank = bootstrap_info.get("prefill_dp_rank")
+
             decode = await self.engine.async_generate(
                 **input_param,
                 sampling_params=sampling_params,
@@ -148,6 +153,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 external_trace_header=trace_header,
                 rid=trace_id,
                 data_parallel_rank=dp_rank,
+                disagg_prefill_dp_rank=prefill_dp_rank,
                 **self._priority_kwargs(priority),
             )
 

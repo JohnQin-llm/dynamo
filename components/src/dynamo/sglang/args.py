@@ -460,11 +460,38 @@ def reserve_free_port(host: str = "localhost") -> Generator[int, None, None]:
         sock.close()
 
 
+# Sentinel socket kept open to prevent port theft between reservation
+# and bootstrap server startup. Released by release_bootstrap_port().
+_bootstrap_sentinel_socket: Optional[socket.socket] = None
+
+
 def _reserve_disaggregation_bootstrap_port() -> int:
     """Reserve a unique port for disaggregation bootstrap.
 
-    Returns:
-        Available port number.
+    Keeps the sentinel socket open so no other process can grab the port
+    before the bootstrap server binds to it. Call release_bootstrap_port()
+    right before Engine creation so aiohttp can rebind with SO_REUSEADDR.
     """
-    with reserve_free_port() as port:
-        return port
+    global _bootstrap_sentinel_socket
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    except (AttributeError, OSError):
+        pass
+    sock.bind(("", 0))
+    port = sock.getsockname()[1]
+    _bootstrap_sentinel_socket = sock
+    return port
+
+
+def release_bootstrap_port():
+    """Release the sentinel socket so the bootstrap server can bind the port.
+
+    Must be called right before sgl.Engine() creation, which starts the
+    bootstrap server internally via start_disagg_service().
+    """
+    global _bootstrap_sentinel_socket
+    if _bootstrap_sentinel_socket is not None:
+        _bootstrap_sentinel_socket.close()
+        _bootstrap_sentinel_socket = None
