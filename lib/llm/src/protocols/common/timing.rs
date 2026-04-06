@@ -330,24 +330,49 @@ impl RequestTracker {
     pub fn record_worker_full(&self, instance_id: u64, dp_rank: u32, worker_type: &'static str) {
         match self.phase() {
             RequestPhase::Prefill => {
-                self.prefill_worker_id.store(instance_id, Ordering::Relaxed);
-                self.prefill_dp_rank.store(dp_rank, Ordering::Relaxed);
-                let _ = self.prefill_worker_type.set(worker_type);
+                self.record_prefill_worker(instance_id, dp_rank, worker_type);
             }
             RequestPhase::Decode => {
-                self.decode_worker_id.store(instance_id, Ordering::Relaxed);
-                self.decode_dp_rank.store(dp_rank, Ordering::Relaxed);
-                let _ = self.decode_worker_type.set(worker_type);
+                self.record_decode_worker(instance_id, dp_rank, worker_type);
             }
             RequestPhase::Aggregated => {
-                self.prefill_worker_id.store(instance_id, Ordering::Relaxed);
-                self.prefill_dp_rank.store(dp_rank, Ordering::Relaxed);
-                let _ = self.prefill_worker_type.set(worker_type);
-                self.decode_worker_id.store(instance_id, Ordering::Relaxed);
-                self.decode_dp_rank.store(dp_rank, Ordering::Relaxed);
-                let _ = self.decode_worker_type.set(worker_type);
+                self.record_prefill_worker(instance_id, dp_rank, worker_type);
+                self.record_decode_worker(instance_id, dp_rank, worker_type);
             }
         }
+    }
+
+    /// Record prefill worker ID, DP rank, and type directly (phase-independent).
+    ///
+    /// This avoids the check-then-act race in `record_worker_full` where the phase
+    /// could change between reading it and writing the fields. Used by the
+    /// PrefillRouter to record worker info without holding the phase barrier,
+    /// enabling parallel prefill+decode dispatch.
+    pub fn record_prefill_worker(
+        &self,
+        instance_id: u64,
+        dp_rank: u32,
+        worker_type: &'static str,
+    ) {
+        self.prefill_worker_id
+            .store(instance_id, Ordering::Relaxed);
+        self.prefill_dp_rank.store(dp_rank, Ordering::Relaxed);
+        let _ = self.prefill_worker_type.set(worker_type);
+    }
+
+    /// Record decode worker ID, DP rank, and type directly (phase-independent).
+    ///
+    /// See `record_prefill_worker` for rationale.
+    pub fn record_decode_worker(
+        &self,
+        instance_id: u64,
+        dp_rank: u32,
+        worker_type: &'static str,
+    ) {
+        self.decode_worker_id
+            .store(instance_id, Ordering::Relaxed);
+        self.decode_dp_rank.store(dp_rank, Ordering::Relaxed);
+        let _ = self.decode_worker_type.set(worker_type);
     }
 
     pub fn record_tokenize_latency(&self, l: Duration) {

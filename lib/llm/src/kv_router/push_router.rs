@@ -429,7 +429,34 @@ impl AsyncEngine<SingleIn<PreprocessedRequest>, ManyOut<Annotated<LLMEngineOutpu
                 routing_token_ids.len(),
                 overlap_amount as usize * block_size,
             );
-            tracker.record_worker_full(instance_id, dp_rank, self.chooser.worker_type());
+            match phase {
+                RequestPhase::Prefill => {
+                    tracker.record_prefill_worker(
+                        instance_id,
+                        dp_rank,
+                        self.chooser.worker_type(),
+                    );
+                }
+                RequestPhase::Decode => {
+                    tracker.record_decode_worker(
+                        instance_id,
+                        dp_rank,
+                        self.chooser.worker_type(),
+                    );
+                }
+                RequestPhase::Aggregated => {
+                    tracker.record_prefill_worker(
+                        instance_id,
+                        dp_rank,
+                        self.chooser.worker_type(),
+                    );
+                    tracker.record_decode_worker(
+                        instance_id,
+                        dp_rank,
+                        self.chooser.worker_type(),
+                    );
+                }
+            }
             tracker.record_router_queue_depth(self.chooser.pending_count());
             if let Some(hit_rate) = tracker.kv_hit_rate() {
                 request_metrics.kv_hit_rate.observe(hit_rate);

@@ -99,7 +99,13 @@ impl
             req.tracker = Some(Arc::new(RequestTracker::new()));
         }
         let tracker = req.tracker.as_ref().unwrap();
-        let prefill_phase_barrier = tracker.set_phase(RequestPhase::Prefill).await;
+
+        // Set phase to Prefill (non-blocking: push_router now uses phase-independent
+        // record_prefill_worker/record_decode_worker, so no barrier is needed).
+        {
+            let _prefill_permit = tracker.set_phase(RequestPhase::Prefill).await;
+            // Permit dropped immediately — no barrier held across routing.
+        }
 
         // Prepare prefill request with max_tokens = 1 (clone after tracker is set)
         let mut prefill_req = req.clone();
@@ -145,9 +151,9 @@ impl
                 let prefill_context =
                     link_child_context(&engine_ctx, prefill_req, request_id.as_str());
 
-                // Pass the phase barrier to the spawned task. It is released after routing
-                // completes so `record_worker_full` finishes before phase changes to Decode.
-                self.spawn_prefill_task(prefill_context, Some(worker_id), prefill_phase_barrier);
+                // No barrier needed: push_router uses phase captured at routing time,
+                // so prefill and decode routing can proceed in parallel.
+                self.spawn_prefill_task(prefill_context, Some(worker_id));
 
                 Ok(PrefillOutcome::Bootstrap(bootstrap_info))
             }
@@ -156,10 +162,6 @@ impl
             | PrefillResolveDecision::NoBootstrapEndpoint => {
                 // Original prefill path: wait for prefill to complete
                 tracing::debug!("Using original prefill path");
-
-                // Drop the phase barrier because we wait for prefill completion in this task,
-                // so there is no race with set_phase(Decode) below.
-                drop(prefill_phase_barrier);
 
                 let prefill_context =
                     link_child_context(&engine_ctx, prefill_req, request_id.as_str());
@@ -192,12 +194,11 @@ impl
             Ok(outcome) => {
                 tracing::debug!("Prefill completed, proceeding to decode");
 
-                // Set phase to Decode for the decode request.
-                // In bootstrap path, this blocks until the spawned prefill task releases its
-                // phase barrier after routing completes, ensuring correct worker attribution.
+                // Set phase to Decode for the decode request (non-blocking).
+                // With phase-independent record_prefill_worker/record_decode_worker in
+                // push_router, no barrier is needed — decode dispatch proceeds immediately.
                 if let Some(ref tracker) = req.tracker {
                     let _decode_permit = tracker.set_phase(RequestPhase::Decode).await;
-                    // Permit is dropped immediately - decode proceeds, no need to hold it
                 }
 
                 let mut decode_req = req;
