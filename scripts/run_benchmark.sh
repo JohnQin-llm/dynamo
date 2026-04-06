@@ -3,20 +3,20 @@
 # Reads model config from InferenceX models.yaml — no manual flag duplication.
 #
 # Usage:
-#   # STP no_dp (default, matches our proven 1P2D runs):
-#   ./run_benchmark.sh -f sglang -t 1p2d -c 64 -n chi2863,chi2870,chi2900
+#   # 1P1D on Switch A nodes with VAST + PFC=0:
+#   ./run_benchmark.sh -f sglang -t 1p1d -c 64 -n chi2868,chi2870
 #
-#   # Match InferenceX EP+DP+MTP config:
-#   ./run_benchmark.sh -f dynamo -t 2p1d --ep --dp --mtp 1 -c 1024 --isl 8192 -n chi2863,chi2870,chi2900
+#   # Match InferenceX EP+DP+MTP config (1P1D):
+#   ./run_benchmark.sh -f dynamo -t 1p1d --ep --dp --mtp 1 -c 1024 --isl 8192 -n chi2868,chi2870
 #
 #   # Run both frameworks:
-#   ./run_benchmark.sh -f both -t 1p2d -c "4 8 16 32 64" -n chi2863,chi2870,chi2900
+#   ./run_benchmark.sh -f both -t 1p1d -c "4 8 16 32 64" -n chi2868,chi2870
 #
-#   # Custom TP per role:
-#   ./run_benchmark.sh -f sglang --prefill-tp 4 --decode-tp 8 -t 1p2d -c 64 -n chi2863,chi2870,chi2900
+#   # 1P2D / 2P1D (requires 3 nodes with VAST mount):
+#   ./run_benchmark.sh -f sglang -t 1p2d -c 64 -n chi2868,chi2870,<third-node>
 #
-#   # Preflight only:
-#   ./run_benchmark.sh --preflight-only -n chi2863,chi2870,chi2900
+#   # Preflight only (check VAST, ionic, GPUs on all nodes):
+#   ./run_benchmark.sh --preflight-only -n chi2868,chi2870
 #
 # Topology:
 #   1p2d  — 1 prefill + 2 decode (node1=P, node2=D, node3=D)
@@ -210,13 +210,14 @@ _run_framework() {
             bl_launch_dynamo_decode "$dn" "$PRIMARY_IP"
         done
 
-        echo "Waiting for frontend..."
-        bl_wait_server "$PRIMARY" 8000 || exit 1
+        echo "Waiting for frontend on port 9000..."
+        bl_wait_server "$PRIMARY" 9000 900 "/health" "healthy" || exit 1
         local extra_workers=$(( ${#PREFILL_NODES[@]} - 1 + ${#DECODE_NODES[@]} ))
         if [[ $extra_workers -gt 0 ]]; then
             echo "  Waiting 60s for $extra_workers additional worker(s) to register..."
             sleep 60
         fi
+        bench_port=9000
     fi
 
     bl_sanity_test "$PRIMARY" "$bench_port" || { echo "Sanity failed for $fw"; bl_cleanup "$BL_CONTAINER" "${ALL_NODES[@]}"; return 1; }
