@@ -1763,6 +1763,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "bytes",
  "clap",
  "dashmap 6.1.0",
  "dynamo-kv-router",
@@ -1776,6 +1777,7 @@ dependencies = [
  "pyo3",
  "pyo3-async-runtimes",
  "pythonize",
+ "reqwest",
  "rmp",
  "serde",
  "serde_json",
