@@ -247,6 +247,8 @@ def main():
     print(f'BL_MODELS_YAML="{yaml_path}"')
     print(f'BL_MODEL_NAME="{args.model}"')
 
+    print(f'BL_BENCH_BACKEND="vllm"')
+
     # Debug: print what we resolved
     print(f'echo "  Config: model={args.model} P:TP{args.prefill_tp}/EP={args.prefill_ep}/DP={args.prefill_dp} D:TP{args.decode_tp}/EP={args.decode_ep}/DP={args.decode_dp} MTP={args.mtp}"')
     print(f'echo "  Prefill max_running={prefill_max_running} chunked={prefill_chunked} mem={prefill_mem}"')

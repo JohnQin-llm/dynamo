@@ -180,6 +180,17 @@ run_preflight() {
             echo "  [OK]   NFS/vast model mount"
         fi
 
+        # 8b. VAST workspace mount (scripts, configs, results all live here)
+        local WS_PATH="${PREFLIGHT_WORKSPACE:-/mnt/vast/john/rocm-dynamo}"
+        local WS_OK
+        WS_OK=$($PREFLIGHT_SSH "$node" "test -d ${WS_PATH}/dynamo && echo Y || echo N" 2>/dev/null)
+        if [[ "$WS_OK" != "Y" ]]; then
+            echo "  [FAIL] VAST workspace not mounted — ${WS_PATH}/dynamo not found (container -v bind will be empty)"
+            FAIL=1
+        else
+            echo "  [OK]   VAST workspace mount (${WS_PATH})"
+        fi
+
         # 9. Management IP — must not be ionic 192.168.x.x
         local MGMT_IP
         MGMT_IP=$(_pf_get_mgmt_ip "$node")

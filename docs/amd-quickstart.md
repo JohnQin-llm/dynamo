@@ -99,11 +99,16 @@ bash scripts/benchmark/setup_network.sh --verify
 bash scripts/benchmark/setup_network.sh --fix-abi CONTAINER_NAME
 ```
 
-2. **Configure ionic IPv4** on all nodes:
+2. **Configure ionic IPv4** on all nodes (run once per node):
 ```bash
 bash scripts/benchmark/setup_network.sh        # auto-detect node ID
-bash scripts/benchmark/setup_network.sh --verify  # check config
+bash scripts/benchmark/setup_network.sh --verify  # check config — must show 8/8 IPv4
 ```
+
+> **Why this is needed:** ionic NICs only support same-subnet RDMA. IPv4
+> assignment creates GID table entries that MoRI's `SearchBySubnet` reads
+> at runtime to auto-match subnets between nodes. Without IPv4, no matching
+> is possible and RDMA connections fail silently.
 
 3. **Start etcd + NATS** on the head node:
 ```bash
@@ -167,13 +172,19 @@ python3 -m dynamo.sglang \
     --disaggregation-ib-device ionic_0,...,ionic_7
 ```
 
+> **Note on `--disaggregation-ib-device`:** Pass ALL 8 ionic devices on every
+> node. You do NOT need to manually find which `ionic_N` matches between nodes.
+> MoRI's `SearchBySubnet` automatically selects the correct NIC for each QP
+> connection based on GID subnet matching. The only prerequisite is that IPv4
+> is assigned on all ports (Step 2 above).
+
 ## Transfer Backends
 
 | Backend | Use Case | Config |
 |---------|----------|--------|
 | **MoRI** | Production (best performance) | `--disaggregation-transfer-backend mori` |
 | **Mooncake** | Alternative RDMA (requires Dynamo frontend) | `--disaggregation-transfer-backend mooncake` |
-| **RIXL/nixl** | Cross-node with DRAM staging | `--disaggregation-transfer-backend nixl` |
+| **RIXL/nixl** | Cross-node with DRAM staging | `--disaggregation-transfer-backend nixl` + deploy vendor-aware UCX 1.12 |
 
 ## Benchmarking (InferenceX-Aligned)
 

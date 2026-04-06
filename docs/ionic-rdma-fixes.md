@@ -36,7 +36,13 @@ graph TD
         Slab["Receive slab"]
         Staging["DRAM staging"]
     end
+    subgraph layer45 [Layer 4+ -- MoRI EP8+DPA]
+        CQE["CQE opcode misreport"]
+        StaleGID["Stale GID entries"]
+        PreWarm["Session pre-warming"]
+    end
     ABI --> IPv4 --> MRLimit --> UDFail --> Chunked
+    UDFail --> CQE --> StaleGID --> PreWarm
 ```
 
 ---
@@ -113,15 +119,32 @@ mismatched subnets time out.
 **Diagnosis:**
 
 ```bash
-bash setup_network.sh --match <REMOTE_HOST>
+# Compare subnet sets between nodes (must be identical)
+for node in nodeA nodeB; do
+    echo "=== $node ==="; ssh $node '
+    for i in 0 1 2 3 4 5 6 7; do
+        printf "ionic_%s subnet=%s\n" $i \
+            $(cat /sys/class/infiniband/ionic_$i/ports/1/gids/1 | cut -d: -f4)
+    done'
+done
+# Subnets will appear in DIFFERENT ORDER per node — this is expected.
+# What matters: both nodes have the SAME SET of 8 subnets.
 ```
 
-**Fix.** MoRI handles this internally (auto-matches subnets across all
-specified devices). Mooncake and RIXL require explicit
-`--disaggregation-ib-device` or rely on the monkey-patch to filter.
+**Fix.**
 
-**Applies to:** All backends, but MoRI is self-healing while Mooncake/RIXL
-need explicit device lists.
+| Backend | How subnet matching works | User action needed |
+|---------|--------------------------|-------------------|
+| **MoRI** | **Automatic.** `SearchBySubnet` in `RegEndpoint` handler scans all local GID entries to find a NIC matching the initiator's subnet. | Just pass all 8 devices: `--disaggregation-ib-device ionic_0,...,ionic_7` |
+| **Mooncake** | **Automatic.** `get_mooncake_ionic_device()` in `mooncake_rocm_staging.py` reads GID tables and selects a device per GPU. | No `--mooncake-ib-device` needed; auto-detects from sysfs |
+| **RIXL** | Semi-auto. UCX device_list filtering + GID auto-detect. | Pass all devices; monkey-patch filters |
+
+**Prerequisite for all backends:** IPv4 must be assigned on every ionic
+port (`setup_ionic_network.sh`) — without IPv4, no IPv4-mapped GIDs
+exist in the GID table, and subnet matching has no data to work with.
+
+**Applies to:** All backends. MoRI is fully self-healing; Mooncake/RIXL
+need explicit device selection or auto-detect filtering.
 
 ---
 
@@ -329,7 +352,7 @@ this internally).
 
 ---
 
-### Layer 5 -- UCX/UCT: IBV_ACCESS_REMOTE_ATOMIC (OPEN)
+### Layer 5 -- UCX/UCT: IBV_ACCESS_REMOTE_ATOMIC (FIXED — vendor-aware UCX 1.12 source build)
 
 **Problem.** UCX's UCT IB memory domain (`uct_ib_md_mem_reg`) hardcodes
 `IBV_ACCESS_REMOTE_ATOMIC (0x8)` in MR access flags, making every
@@ -380,10 +403,33 @@ uses XGMI (not ionic) for inter-GPU communication, so ionic-specific
 stripping would not affect it. This requires a 10-15 line UCX patch
 with vendor detection logic.
 
-**Current status:** RIXL quick test (single request) works. Sustained
-benchmark fails because the global env var breaks RCCL. Mooncake
-backend is recommended as the workaround (calls `ibv_reg_mr(access=0x7)`
-directly via its own engine, no UCX involved).
+**Current status:** Vendor-aware fix built from UCX 1.12 source (matching
+container ABI). The fix adds a vendor check in `uct_ib_md_access_flags()`:
+
+```c
+if (IBV_DEV_ATTR(&md->dev, vendor_id) == 0x1dd8) {
+    access_flags &= ~IBV_ACCESS_REMOTE_ATOMIC;
+}
+```
+
+This strips `IBV_ACCESS_REMOTE_ATOMIC` only for ionic (Pensando `0x1dd8`).
+RCCL uses XGMI (not ionic) and is unaffected — allreduce confirmed working.
+
+**Important:** The container ships UCX 1.12; the `ucx/build_rocm/` tree is
+UCX 1.21 (ABI-incompatible — causes segfault if deployed to UCX 1.12
+container). Use the ABI-compatible build at `ucx-1.12/build_ionic/`.
+
+**Deploy:**
+```bash
+# ABI-compatible UCX 1.12 build (535 KB, matches container's libucx0)
+docker cp ucx-1.12/build_ionic/src/uct/ib/.libs/libuct_ib.so.0.0.0 \
+    <container>:/usr/lib/x86_64-linux-gnu/ucx/libuct_ib.so.0.0.0
+```
+
+**Tested:** RIXL disagg serving 3/3 requests PASS (Qwen2.5-0.5B, chi2811↔chi2812).
+RCCL allreduce passes. No segfaults (ABI-compatible build).
+
+**Source:** `ucx-1.12/src/uct/ib/base/ib_md.c` — patched `uct_ib_md_access_flags()`.
 
 **Deployment script:** `ucx/fix_ionic_atomic_flags.sh`
 ```bash
@@ -398,6 +444,343 @@ directly via its own engine, no UCX involved).
 
 ---
 
+## Layer 4 — CQE Opcode Misreport (ionic driver bug)
+
+### Problem
+
+When an RDMA WRITE operation fails on ionic (e.g., `transport retry counter
+exceeded`, status=12), the ionic driver reports the CQE with `opcode=0`
+(`IBV_WC_SEND`) instead of the correct `opcode=1` (`IBV_WC_RDMA_WRITE`).
+
+In MoRI's `NotifManager::ProcessOneCqe`, the opcode determines the error
+handler: `IBV_WC_SEND` logs the error but does NOT update `TransferStatus`,
+while the WRITE handler (else branch) correctly calls
+`status->Update(StatusCode::ERR_RDMA_OP, ...)`. When a failed WRITE is
+misclassified as SEND, the transfer status is never updated, and the decode
+worker waits indefinitely for KV transfer completion.
+
+**Evidence:**
+- `wr_id` values in SEND CQEs are large heap pointers (e.g., `111139853241008`),
+  matching `CqCallbackMessage*` from WRITE operations. Notification SEND uses
+  small `TransferUniqueId` values.
+- With `enable_notification=False` (SGLang disagg default), no `IBV_WR_SEND`
+  operations are posted, so any `IBV_WC_SEND` CQE must be a misreported WRITE.
+- MoRI stress test (`tests/python/io/stress_test.py`) passes because all
+  completions succeed — the opcode is only wrong for FAILED completions.
+- RCCL allreduce (3 Tbps, 24 GPUs, 0 errors) uses different QP configuration
+  and is unaffected.
+
+**Impact:** EP8+DPA disaggregated serving hangs on the second request.
+The first request succeeds, but subsequent requests trigger RDMA WRITE
+failures (possibly due to concurrent QP load), and the misreported CQE
+prevents proper error handling and retry.
+
+### Fix (MoRI C++ patch)
+
+In `src/io/rdma/backend_impl.cpp`, `ProcessOneCqe` method, add a `wr_id`
+check to distinguish true SEND completions from misreported WRITE completions:
+
+```cpp
+} else if (wc[i].opcode == IBV_WC_SEND) {
+    uint64_t id = wc[i].wr_id;
+    if (wc[i].status != IBV_WC_SUCCESS && id > 0x100000) {
+        // ionic CQE bug: RDMA_WRITE error reported as SEND. Route to WRITE error handler.
+        CqCallbackMessage* msg = reinterpret_cast<CqCallbackMessage*>(id);
+        uint32_t lastBatchSize = msg->meta->finishedBatchSize.fetch_add(msg->batchSize);
+        msg->meta->status->Update(StatusCode::ERR_RDMA_OP, ibv_wc_status_str(wc[i].status));
+        MORI_IO_ERROR("CQE WRITE-as-SEND fix wr_id {} status {}: {}",
+                      id, wc[i].status, ibv_wc_status_str(wc[i].status));
+        if ((lastBatchSize + msg->batchSize) == msg->meta->totalBatchSize) {
+            delete msg->meta;
+        }
+        delete msg;
+    } else if (wc[i].status != IBV_WC_SUCCESS) {
+        MORI_IO_ERROR("NotifManager receive send cqe failed for wr_id {} status {}: {}",
+                      id, wc[i].status, ibv_wc_status_str(wc[i].status));
+    }
+```
+
+**Rebuild:** `cd build && cmake --build . --target mori_io -j8`, then copy
+`build/src/io/libmori_io.so` to `python/mori/libmori_io.so`.
+
+**Result:** EP8+DPA benchmark completes (160/160 requests, 0 hangs). RDMA
+WRITE failures still occur (ionic hardware issue), but they are now properly
+reported to the transfer status, allowing the framework to handle retries.
+
+**Files:**
+- `src/io/rdma/backend_impl.cpp` — `ProcessOneCqe` method (~line 332)
+- Related: `FIXME` comment at line 306 about notification index wrap-around
+
+**Applies to:** MoRI only (Mooncake and RIXL use different CQ handling).
+
+---
+
+## Layer 5 — Stale GID Table Entries
+
+### Problem
+
+When `setup_ionic_network.sh` adds new IPv4 addresses to ionic interfaces,
+old addresses from previous configurations remain. Each IPv4 creates a GID
+entry in the RDMA GID table. MoRI selects the GID index based on table
+order, and may pick a stale GID that points to a subnet the remote node
+doesn't have, causing `ibv_modify_qp` INIT→RTR to fail with
+`Connection timed out`.
+
+**Evidence:**
+- chi2900 had 3 IPs per ionic interface (2 stale + 1 correct)
+- GID[2] pointed to stale `192.168.1.100` (old subnet)
+- Remote node chi2870 only had `192.168.165-172.70` (new subnet)
+- QP setup for the first pair succeeded (lucky GID pick), second pair failed
+
+### Fix
+
+`setup_ionic_network.sh` now automatically removes stale IPs before adding
+the correct one:
+
+```bash
+# Remove stale IPs on non-matching subnets (prevents GID table pollution)
+stale_ips=$(ip -4 addr show "$iface" | grep "inet 192.168\." | \
+            grep -v "192.168.${subnet}\." | awk '{print $2}' || true)
+for stale in $stale_ips; do
+    ip addr del "$stale" dev "$iface" 2>/dev/null || true
+    echo "  DEL: ionic_$i ($iface) removed stale $stale"
+done
+```
+
+**Files:**
+- `scripts/setup_ionic_network.sh` — IP assignment loop (~line 203)
+- `scripts/preflight_check.sh` — auto-runs setup when ionic IPv4 < 8/8
+
+**Applies to:** All backends (MoRI, Mooncake, RIXL).
+
+---
+
+## Layer 6 — Session Pre-Warming for EP8+DPA (performance optimization)
+
+### Problem
+
+In EP8+DPA disaggregated serving, the first KV transfer after a decode peer
+registers triggers **lazy session creation**: each prefill DP rank creates 61
+sessions (one per KV cache layer) to each decode worker. With 8 DP ranks ×
+61 layers × 2 decode workers = **976 sessions**, each requiring a TCP
+round-trip (`AskRemoteMemoryRegion`) and `ibv_reg_mr` on the decode side.
+
+Without pre-warming, session creation happens **during** the first
+`batch_write`, mixing `ibv_reg_mr` and `ibv_post_send` on the same QPs.
+This creates a burst of ~488 `ibv_reg_mr` calls on each decode node at the
+exact moment data is being transferred, widening the window for any ionic
+driver race conditions.
+
+### Fix
+
+In `conn.py`, add session pre-warming in `_add_remote_peer`, immediately
+after `register_remote_engine`:
+
+```python
+# Pre-warm: create all sessions upfront to complete MR registration
+# before real data transfer starts.
+try:
+    n_warm = min(len(self.kv_mem_descs), len(register_info.dst_kv_mem_descs))
+    for i in range(n_warm):
+        self.engine.create_session(self.kv_mem_descs[i],
+                                   register_info.dst_kv_mem_descs[i])
+    logger.info("Pre-warmed %d sessions for peer %s", n_warm, engine_key)
+except Exception as e:
+    logger.warning("Session pre-warm failed for %s: %s", engine_key, e)
+```
+
+### Unit Test Results (1P2D, 8 devices × 61 buffers × 2 targets)
+
+| Metric | Without Pre-warming | With Pre-warming |
+|--------|:-------------------:|:----------------:|
+| Errors | 0 | 0 |
+| Avg transfer time | 0.569s | 0.136s |
+| Speedup | — | **4.2x** |
+| Pre-warm overhead | — | 0.137s (one-time) |
+
+Pre-warming separates `ibv_reg_mr` (startup) from `ibv_post_send`
+(inference), reducing first-transfer latency by 4.2x. This is a
+**performance optimization**, not a correctness fix — the CQE opcode
+fix (Layer 4) handles correctness.
+
+**Files:**
+- `sglang/python/sglang/srt/disaggregation/mori/conn.py` — `_add_remote_peer`
+
+**Applies to:** MoRI EP8+DPA only.
+
+---
+
+## Layer 7 — QP Error Recovery: Session Invalidation (REDUCED — cross-subnet fix eliminates root cause)
+
+### Problem
+
+When an ionic RDMA WRITE fails (status 10 `remote_access_error` or status 12
+`transport_retry_exceeded`), the QP enters `IBV_QPS_ERR` state. MoRI's
+`GetOrCreateSessionCached` returns the cached session that holds the dead QP.
+All subsequent `ibv_post_send` calls on that QP return `Work Request Flushed
+Error` (status 5) — a permanent failure cascade.
+
+Key code issues:
+- `RdmaBackendSession::Alive()` always returns `true` (no health check)
+- `sessionCache` has no eviction for dead sessions
+- `CreateSession` reuses existing QP endpoints from `rTable` (doesn't create new QPs)
+
+### Partial Fix Implemented
+
+**Session MarkDead + lazy eviction** (in `backend_impl.cpp`):
+1. Added `std::shared_ptr<std::atomic<bool>> dead_` to `RdmaBackendSession`
+2. `NotifManager::ProcessOneCqe` calls `QpErrorCallback` on primary CQE errors
+3. `InvalidateSessionsByRemoteEngine()` marks matching sessions as dead
+4. `GetOrCreateSessionCached()` evicts dead sessions and creates new ones
+
+**Result**: Sessions are correctly marked dead and evicted. But new sessions
+still use the old ERROR-state QP because `CreateSession` → `CountEndpoint` → 
+`GetAllEndpoint` returns the stale QP from `rTable`.
+
+### What's Needed but Not Yet Implemented
+
+**QP endpoint removal from `rTable` + `epsMap`** — This requires a
+`RemoveEndpointsByRemoteEngine()` method on `RdmaManager`. However, calling it
+from the CQE error path causes a **deadlock**:
+
+```
+NotifManager thread:
+  EnumerateEndpoints() [holds rdma->mu shared_lock]
+    → ProcessOneCqe()
+      → callback → InvalidateSessionsByRemoteEngine()
+        → rdma->RemoveEndpoints() [needs rdma->mu unique_lock]
+        → DEADLOCK (shared_lock + unique_lock on same thread)
+```
+
+Moving `RemoveEndpoints` to the eviction path in `GetOrCreateSessionCached`
+(worker thread) also risks deadlock:
+```
+Worker: sessionCacheMu → RemoveEndpoints (rdma->mu unique_lock)
+Notif:  rdma->mu shared_lock → callback → sessionCacheMu
+→ lock order inversion
+```
+
+### Recommended Architecture Change
+
+To properly fix, MoRI needs one of:
+1. **Deferred cleanup queue**: callback pushes `(remoteKey)` to a lock-free queue;
+   a separate thread processes removals asynchronously
+2. **QP state check in `CreateSession`**: query `ibv_query_qp()` before reusing
+   an endpoint; if QP is in ERR state, destroy it and create a new one
+3. **Endpoint versioning**: add a generation counter; `CreateSession` skips
+   endpoints whose generation doesn't match the current value
+
+Option 2 is simplest and doesn't require lock changes.
+
+### Current Workaround
+
+The CQE opcode fix (Layer 4) prevents hangs — failed transfers report errors
+to SGLang. With session `MarkDead`, subsequent requests on different sessions
+work. The cross-subnet fix (Layer 8) eliminates the primary source of
+`transport_retry_exceeded` errors, which were the main trigger for QP error
+states. Remaining QP errors should be rare (ionic hardware transients only).
+
+**Files:**
+- `src/io/rdma/backend_impl.cpp` — `ProcessOneCqe`, `GetOrCreateSessionCached`,
+  `InvalidateSessionsByRemoteEngine`
+- `src/io/rdma/backend_impl.hpp` — `RdmaBackendSession::dead_`, `QpErrorCallback`
+
+---
+
+## Layer 8 — Cross-Subnet RDMA Failure (ionic hardware limitation)
+
+### Problem
+
+Ionic NICs **only support RDMA between NICs on the same subnet**. Cross-subnet
+RDMA WRITE fails silently with `transport retry counter exceeded` (~1048ms).
+IP-level ping works across subnets, but RoCE data path does not.
+
+**Proof** (unit test with forced device selection):
+- `ionic_0(subnet 178) ↔ ionic_2(subnet 178)` = **0 errors** ✅
+- `ionic_0(subnet 178) ↔ ionic_0(subnet 177)` = **HUNG** ❌
+- `ionic_0(subnet 178) ↔ ionic_1(subnet 179)` = **HUNG** ❌
+
+### Root Cause
+
+Each node's `ionic_N` label maps to **different physical PCI addresses** and
+**different subnets** across nodes (PCI bus enumeration order varies):
+
+```
+chi2811: ionic_0=PCI:79:00(subnet 178), ionic_2=PCI:69:00(subnet 177)
+chi2812: ionic_0=PCI:69:00(subnet 177), ionic_2=PCI:79:00(subnet 178)
+```
+
+MoRI's `BuildRdmaConn` (initiator/prefill) calls `Search(topo.local)` which
+uses `MatchGpuAndNic()` to select a NIC by PCI topology — this is correct.
+But the responder (decode) in `HandleControlPlaneProtocol` `RegEndpoint`
+also uses `Search(msg.topo.remote)` for the **remote** GPU ID against
+**local** PCI topology, which can select a different-subnet NIC.
+
+**Why stress_test passes but disagg fails:** stress_test connects each GPU
+process to only 1 peer GPU, and identical PCI layouts create diagonal
+(same-index, same-subnet) paths. Disagg requires each prefill DP rank to
+connect to ALL 8 decode DP ranks — 7 of 8 are cross-index, hitting
+different subnets.
+
+### Fix Implemented
+
+**`SearchBySubnet(remoteGid)`** — new method on `RdmaManager` that extracts
+the `/24` subnet from the initiator's IPv4-mapped GID and scans all local
+devices' GID tables to find a matching one.
+
+IPv4-mapped GID layout (`::ffff:A.B.C.D`):
+```
+bytes  0–9:  0x00 (all zeros)
+bytes 10–11: 0xff, 0xff
+byte  12:    A (192)
+byte  13:    B (168)
+byte  14:    C (subnet — THIS is compared)
+byte  15:    D (node ID)
+```
+
+In `HandleControlPlaneProtocol` `RegEndpoint` handler, after the topology-based
+`Search()`, `SearchBySubnet(msg.eph.eth.gid)` overrides the device selection
+if the topology-based pick is on a different subnet:
+
+```cpp
+auto candidates = rdma->Search(msg.topo.remote);
+auto [devId, weight] = candidates[0];
+
+auto subnetDev = rdma->SearchBySubnet(msg.eph.eth.gid);
+if (subnetDev.has_value() && *subnetDev != devId) {
+    MORI_IO_INFO("RegEndpoint: subnet-match override dev {} -> {}",
+                 devId, *subnetDev);
+    devId = *subnetDev;
+}
+
+application::RdmaEndpoint lep = rdma->CreateEndpoint(devId);
+```
+
+The method iterates all `availDevices` and for each, queries every GID table
+entry via `ibv_query_gid`. A match requires: IPv4-mapped format (first 10
+bytes zero, bytes 10–11 = `0xff`) AND byte 14 (subnet octet) equal to the
+initiator's.
+
+**Auto-apply:** `mori_patches.py` includes this patch (patch 3). Run inside
+container: `python3 /tmp/mori_patches.py` — patches both `.hpp` and `.cpp`,
+then rebuilds `libmori_io.so`.
+
+**AskMemoryRegion consistency:** `AskMemoryRegion` receives `msg.devId` from
+the initiator and uses it directly (`rdma->RegisterLocalMemory(msg.devId, ...)`).
+The `devId` sent back in `WriteMessageRegEndpoint` is the subnet-matched one,
+so the initiator's subsequent `AskRemoteMemoryRegion(ekey, ep.rdevId, ...)` will
+use the correct device.
+
+**Files:**
+- `mori-amd/src/io/rdma/backend_impl.hpp` — `SearchBySubnet` declaration
+- `mori-amd/src/io/rdma/backend_impl.cpp` — `SearchBySubnet` impl + `RegEndpoint` handler
+- `dynamo/scripts/mori_patches.py` — auto-apply patch (patch 3)
+- `mori-amd/src/application/topology/system.cpp` — `MatchGpuAndNic` (unchanged, fallback)
+
+**Applies to:** MoRI on multi-node ionic clusters with heterogeneous PCI topology.
+
+---
+
 ## Cross-Backend Applicability Matrix
 
 | Fix | MoRI | Mooncake | RIXL/nixl | Scope |
@@ -405,7 +788,12 @@ directly via its own engine, no UCX involved).
 | libionic ABI (docker cp) | X | X | X | Generic ionic |
 | IPv4 on ionic ports | X | X | X | Generic ionic |
 | Subnet matching | X | X | X | Generic ionic |
+| Stale GID cleanup | X | X | X | Generic ionic |
 | Management IP (ip route get) | X | X | X | Generic ionic |
+| Cross-subnet NIC selection (SearchBySubnet) | X | | | MoRI EP8+DPA (ionic same-subnet) |
+| CQE opcode misreport (WRITE→SEND) | X | | | MoRI EP8+DPA |
+| Session pre-warming (perf) | X | | | MoRI EP8+DPA |
+| QP error recovery / session invalidation | X (partial) | | | MoRI EP8+DPA |
 | mmap+mlock (not hipHostMalloc) | | X | X | Mooncake+RIXL |
 | DRAM staging (no GPUDirect) | | X | X | Mooncake+RIXL |
 | Chunked MR (190 MB) | | X | X | Mooncake+RIXL |
@@ -416,7 +804,7 @@ directly via its own engine, no UCX involved).
 | UCX_IB_GID_INDEX auto-detect | | | X | RIXL only |
 | Slab-to-GPU direct copy | | X | X | Mooncake+RIXL |
 | hipHostRegister + NUMA bind | | X | X | Mooncake+RIXL |
-| UCT IBV_ACCESS_REMOTE_ATOMIC | | | OPEN | RIXL only (needs vendor-aware UCX patch) |
+| UCT IBV_ACCESS_REMOTE_ATOMIC | | | Fixed | RIXL only (vendor-aware: strips atomic for ionic only, RCCL unaffected) |
 
 ### Why Each Backend Needs Different Fixes
 
@@ -574,11 +962,42 @@ exceeding the total limit.
 
 `ionic_0` on node A may be a different physical port than `ionic_0` on
 node B. They connect to different leaf switches and have different GID
-subnets. MoRI handles this internally (auto-matches subnets). For
-Mooncake/RIXL, either use `setup_network.sh --match` to find matching
-devices, or pass all devices and let the auto-detect filter work.
+subnets. **MoRI auto-handles this** via `SearchBySubnet` — just pass all
+8 devices in `--disaggregation-ib-device` and the responder automatically
+picks the same-subnet NIC for each connection. For Mooncake/RIXL, either
+use `setup_network.sh --match` to find matching devices, or pass all
+devices and let the auto-detect filter work.
 
-### 5. Management IPs lack RDMA L2 connectivity
+### 5. Cross-subnet RDMA failure: how it was found and fixed
+
+**How it manifested:** MoRI `stress_test` (1:1 diagonal GPU pairs) passed
+with 0 errors, but EP8+DPA disagg (8×8 full mesh) failed with
+`transport retry counter exceeded` on ~87% of connections.
+
+**Why the test gap existed:** `stress_test` maps each GPU process to one
+peer GPU at the same index. With identical hardware, `MatchGpuAndNic`
+returns the same PCI bus on both sides → same subnet → always works.
+EP8+DPA creates 64 connections (each prefill GPU to ALL decode GPUs) —
+non-diagonal pairs hit different subnets.
+
+**Root cause:** In `HandleControlPlaneProtocol`, the `RegEndpoint` handler
+called `Search(msg.topo.remote)` using the **remote** GPU's topology in
+the **local** PCI tree. For non-diagonal pairs (prefill GPU 3 → decode
+GPU 0), this selected a NIC on a different subnet than the initiator's.
+
+**Fix:** `SearchBySubnet(remoteGid)` extracts byte[14] from the
+initiator's IPv4-mapped GID and scans all local GID table entries to find
+a matching subnet. Applied automatically via `mori_patches.py` patch 3.
+
+**Validation:** EP8+DPA simulation (64 QPs, 8 layers/peer) — old partial
+fix: 7.8% success; `SearchBySubnet`: 100% success. See Layer 8.
+
+**Lesson:** When a test passes for simple topology (1:1) but fails for
+complex topology (N:M), check whether the NIC/device selection path
+differs between initiator and responder — the responder often uses
+remote topology to select a local resource.
+
+### 6. Management IPs lack RDMA L2 connectivity
 
 Pre-configured IPs (192.168.1.x, 192.168.48.x) are management addresses
 on the host's default interface. They may not have RDMA fabric
@@ -586,21 +1005,21 @@ connectivity even though ICMP ping works (L3 routing vs L2 RoCE). Always
 use the IPs assigned by `setup_network.sh` (192.168.{20-27,147,165-172}.x)
 for RDMA GIDs.
 
-### 6. UCX needs rc_v only on ionic
+### 7. UCX needs rc_v only on ionic
 
 UCX's Unreliable Datagram (UD) transport tries to create memory pools with
 `ibv_reg_mr(access=0xf)` which includes `IBV_ACCESS_ON_DEMAND`. ionic
 does not support on-demand paging, so UD pool creation fails. Set
 `UCX_TLS=rc_v,tcp` and `UCX_IB_REG_METHODS=direct`.
 
-### 7. VRAM is not freed when containers stop
+### 8. VRAM is not freed when containers stop
 
 Docker containers that loaded a model hold GPU VRAM even after the
 inference process exits (until `docker rm`). Always `docker rm -f` before
 starting new tests, and check with `amd-smi monitor` that VRAM is clean.
 Stale VRAM causes OOM during CUDA graph capture.
 
-### 8. For a new RDMA backend on ionic, implement these in order
+### 9. For a new RDMA backend on ionic, implement these in order
 
 1. Fix libionic ABI (Layer 0) -- prerequisite for everything
 2. Assign IPv4 and verify subnet matching (Layer 1) -- prerequisite for QP
@@ -723,11 +1142,11 @@ the receive path.
 |---------|-----|-----|-----|-----|------|------|------|--------|
 | **MoRI** (sglang_router) | 133 | 245 | 433 | 760 | 1,229 | 1,829 | 3,074 | Production |
 | **Mooncake** (Dynamo, slab RDMA) | 135 | 246 | 436 | 776 | 1,171 | 1,850 | 3,088 | Production |
-| **RIXL/nixl** (chunked MR) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | Blocked (Layer 5) |
+| **RIXL/nixl** (chunked MR) | N/A | N/A | N/A | N/A | N/A | N/A | N/A | Working (3/3 pass, needs perf test) |
 
 Throughput in output tokens/sec. MoRI and Mooncake are within 2% of each
-other, demonstrating that DRAM staging + chunked MR adds negligible
-overhead compared to MoRI's native C++ path.
+other. RIXL disagg serving is now functional (3/3 requests pass with
+Qwen2.5-0.5B on chi2811↔chi2812). Performance benchmarking pending.
 
 ### RIXL Status Detail
 
@@ -736,23 +1155,24 @@ overhead compared to MoRI's native C++ path.
 | DRAM staging (mmap+mlock) | Working |
 | Chunked MR (190 MB) | Working (unit tests 20/20) |
 | Receive slab (200 MB) | Working (decode registers OK) |
-| UCX device_list filtering | Working (all 8 ionic auto-detect) |
+| UCX device_list filtering | Working (subnet-aware single-device selection) |
 | UCX GID index auto-detect | Working (skips mgmt IPs) |
-| UCX connection (loadRemoteMD) | Working (0 errors) |
-| Quick test (1 request) | Working (TCP fallback) |
-| **Sustained RDMA transfers** | **Fixed** (UCT access=0x7, see Layer 5 fix) |
+| UCX connection (loadRemoteMD) | Working (vendor-aware UCX 1.12) |
+| Subnet-aware device selection | Working (`_get_ionic_device_subnet_map` in nixl_rocm_staging.py) |
+| **Disagg serving (end-to-end)** | **Working** (3/3 requests pass, Qwen2.5-0.5B, chi2811↔chi2812) |
 
-RIXL's Python-level implementation is complete and correct. The UCX UCT
-layer blocker (`IBV_ACCESS_REMOTE_ATOMIC` in MR registration) has been
-fixed by patching `UCT_IB_MEM_ACCESS_FLAGS` in `ib_md.h` to remove the
-atomic flag. Both source-rebuilt and binary-patched libraries are
-deployed.
+**Fixes applied (all required for RIXL on ionic):**
+1. **UCT atomic flag** — vendor-aware UCX 1.12 source build strips
+   `IBV_ACCESS_REMOTE_ATOMIC` for ionic only (RCCL unaffected)
+2. **Subnet matching** — `nixl_rocm_staging.py` selects single device per
+   GPU by sorted subnet, ensuring both nodes pick the same-subnet NIC
+3. **Bootstrap IP** — `sglang_router --prefill` must use real IP (not
+   `127.0.0.1`) so decode can reach prefill's bootstrap server at port 8998
 
 ### Backend Selection Guide for ionic
 
 | Scenario | Recommended Backend | Why |
 |----------|-------------------|-----|
-| Production disagg | **MoRI** | Native C++, fastest, no workarounds needed |
-| Mooncake compatibility | **Mooncake** | DRAM staging + chunked MR, matches MoRI perf |
-| RIXL/nixl required | **Blocked** | UCT atomic flag issue; use Mooncake instead |
-| Future (UCX fixed) | **RIXL** | Chunked MR + slab implemented, pending UCX fix |
+| Production disagg (EP/DP) | **MoRI** | Native C++, fastest, cross-subnet fix, no workarounds needed |
+| Mooncake compatibility | **Mooncake** | DRAM staging + chunked MR, auto subnet detect |
+| RIXL/nixl disagg | **RIXL** | Vendor-aware UCX deployed; RCCL-safe, EP/DP compatible |

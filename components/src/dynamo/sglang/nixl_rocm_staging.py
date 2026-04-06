@@ -245,17 +245,46 @@ def _parse_ipv4_gid(gid_hex: str) -> Optional[str]:
         return None
 
 
+def _get_ionic_device_subnet_map(devs: list[str]) -> dict[str, tuple[str, int]]:
+    """Build device→(subnet, gid_idx) map from sysfs GID tables.
+
+    Only includes devices with IPv4-mapped GIDs that are NOT management subnets.
+    """
+    dev_map: dict[str, tuple[str, int]] = {}
+    for dev in devs:
+        gid_dir = f"/sys/class/infiniband/{dev}/ports/1/gids"
+        if not os.path.isdir(gid_dir):
+            continue
+        for idx in range(16):
+            try:
+                with open(f"{gid_dir}/{idx}") as f:
+                    gid_hex = f.read().strip()
+            except (OSError, IOError):
+                break
+            if not gid_hex or gid_hex == "0000:0000:0000:0000:0000:0000:0000:0000":
+                break
+            ipv4 = _parse_ipv4_gid(gid_hex)
+            if ipv4 is None:
+                continue
+            subnet = ".".join(ipv4.split(".")[:3])
+            if subnet in _MGMT_SUBNETS:
+                continue
+            dev_map[dev] = (subnet, idx)
+            break
+    return dev_map
+
+
 def _get_ionic_rdma_config() -> tuple[Optional[str], Optional[int]]:
     """Auto-detect ionic devices with RDMA-capable GIDs.
 
-    Scans each ionic device's GID table to find IPv4-mapped GIDs that are
-    NOT on management subnets (192.168.1.x, etc.).  These are the GIDs
-    added by ``setup_network.sh`` and guaranteed to have RDMA fabric
-    connectivity.
+    For UCX-based backends (RIXL), restricts device_list to a SINGLE device
+    matching the current GPU's subnet affinity. This prevents UCX from
+    advertising connections on mismatched subnets (ionic same-subnet
+    requirement). Both nodes must have IPv4 assigned via setup_ionic_network.sh.
 
     Returns:
-        (device_list, gid_index) — comma-space separated device names
-        for RIXL's ``create_backend("UCX", {"device_list": ...})``,
+        (device_list, gid_index) — device name for UCX's
+        ``create_backend("UCX", {"device_list": ...})``,
         and the GID index to use (for ``UCX_IB_GID_INDEX``).
         Returns (None, None) if no ionic devices found.
     """
@@ -273,52 +302,37 @@ def _get_ionic_rdma_config() -> tuple[Optional[str], Optional[int]]:
             return None, None
 
     devs = [d.strip() for d in ib_dev_env.split(",") if d.strip()]
-    rdma_devs: list[str] = []
-    best_gid_idx: Optional[int] = None
+    dev_map = _get_ionic_device_subnet_map(devs)
 
-    for dev in devs:
-        gid_dir = f"/sys/class/infiniband/{dev}/ports/1/gids"
-        if not os.path.isdir(gid_dir):
-            continue
-
-        for idx in range(16):
-            gid_path = f"{gid_dir}/{idx}"
-            try:
-                with open(gid_path) as f:
-                    gid_hex = f.read().strip()
-            except (OSError, IOError):
-                break
-            if not gid_hex or gid_hex == "0000:0000:0000:0000:0000:0000:0000:0000":
-                break
-
-            ipv4 = _parse_ipv4_gid(gid_hex)
-            if ipv4 is None:
-                continue
-
-            subnet = ".".join(ipv4.split(".")[:3])
-            if subnet in _MGMT_SUBNETS:
-                continue
-
-            if dev not in rdma_devs:
-                rdma_devs.append(dev)
-            if best_gid_idx is None:
-                best_gid_idx = idx
-                logger.info(
-                    "Ionic RDMA: %s GID[%d] = %s (subnet %s) — selected as UCX GID index",
-                    dev, idx, ipv4, subnet,
-                )
-            break  # found RDMA GID for this device
-
-    if not rdma_devs:
+    if not dev_map:
         logger.warning("No ionic devices with RDMA-capable GIDs found")
         return None, None
 
-    device_list = ", ".join(rdma_devs)
+    # Select a single device for this GPU process.
+    # With TP=1, each process uses one GPU (CUDA_VISIBLE_DEVICES).
+    # Pick device by round-robin over sorted subnets to ensure both nodes
+    # select devices on the SAME subnet for the same GPU index.
+    try:
+        import torch
+        gpu_id = torch.cuda.current_device() if torch.cuda.is_available() else 0
+    except Exception:
+        gpu_id = 0
+
+    sorted_devs = sorted(dev_map.keys(), key=lambda d: dev_map[d][0])
+    selected = sorted_devs[gpu_id % len(sorted_devs)]
+    subnet, gid_idx = dev_map[selected]
+
     logger.info(
-        "Ionic RDMA config: devices=[%s], gid_index=%d (%d/%d devices have RDMA GIDs)",
-        device_list, best_gid_idx or 0, len(rdma_devs), len(devs),
+        "Ionic RDMA: GPU %d → %s (subnet %s, GID[%d]) — "
+        "single device for UCX (avoids cross-subnet connections)",
+        gpu_id, selected, subnet, gid_idx,
     )
-    return device_list, best_gid_idx
+
+    # Log full map for debugging
+    all_devs = ", ".join(f"{d}={dev_map[d][0]}" for d in sorted_devs)
+    logger.info("Ionic subnet map: %s", all_devs)
+
+    return selected, gid_idx
 
 
 class _CompletedTransfer:
@@ -594,6 +608,17 @@ def patch_nixl_for_rocm():
                 os.environ.setdefault("UCX_IB_GID_INDEX", str(gid_idx))
             os.environ.setdefault("UCX_TLS", "rc_v,tcp")
             os.environ.setdefault("UCX_IB_REG_METHODS", "direct")
+            # Performance tuning for ionic:
+            os.environ.setdefault("UCX_RNDV_THRESH", "1048576")  # eager up to 1MB
+            os.environ.setdefault("UCX_RC_TIMEOUT", "100ms")
+            os.environ.setdefault("UCX_RC_RETRY_COUNT", "12")
+            # Reduce RC path setup overhead
+            os.environ.setdefault("UCX_RC_PATH_MTU", "4096")
+            # Reuse RC connections aggressively
+            os.environ.setdefault("UCX_RC_FC_WND_SIZE", "512")
+            os.environ.setdefault("UCX_RC_TX_NUM_GET_BYTES", "4194304")
+            # Pre-allocate larger TX/RX buffers to avoid resizing
+            os.environ.setdefault("UCX_RC_TX_QUEUE_LEN", "256")
             # NOTE: UCX_IB_DISABLE_ATOMIC is NOT set here — it would break
             # RCCL/NCCL which also uses UCX for inter-GPU communication.
             # The patched libuct_ib.so reads this env var in uct_ib_reg_mr()

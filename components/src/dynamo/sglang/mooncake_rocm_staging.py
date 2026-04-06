@@ -68,11 +68,108 @@ _PATCHED = False  # guard against double-patch
 
 
 # ---------------------------------------------------------------------------
+# Eager ionic device auto-detect — must run BEFORE init_mooncake_transfer_engine
+# ---------------------------------------------------------------------------
+# Patch get_ib_devices_for_gpu immediately at import time (not lazily in
+# patch_mooncake_for_rocm) because init_mooncake_transfer_engine() is called
+# during model loading in parallel_state.py, before the KV manager patch runs.
+if _STAGING_ENABLED:
+    try:
+        from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+            get_ib_devices_for_gpu as _orig_get_ib_devices,
+        )
+        import sglang.srt.distributed.device_communicators.mooncake_transfer_engine as _mc_mod
+
+        def _early_patched_get_ib_devices(ib_device_str, gpu_id):
+            if ib_device_str:
+                return _orig_get_ib_devices(ib_device_str, gpu_id)
+            auto_dev = get_mooncake_ionic_device(gpu_id)
+            if auto_dev:
+                logger.info(
+                    "Mooncake early-patch: auto-selected %s for GPU %d",
+                    auto_dev, gpu_id,
+                )
+                return auto_dev
+            return _orig_get_ib_devices(ib_device_str, gpu_id)
+
+        _mc_mod.get_ib_devices_for_gpu = _early_patched_get_ib_devices
+        logger.info("ROCm: patched get_ib_devices_for_gpu at import (before engine init)")
+    except ImportError:
+        pass
+
+# ---------------------------------------------------------------------------
 # DRAM staging pool — shared implementation (after _IS_ROCM detection)
 # ---------------------------------------------------------------------------
 from dynamo.sglang.rocm_dram_staging_common import (  # noqa: E402
     RocmDramStaging as _RocmDramStaging,
 )
+
+
+# ---------------------------------------------------------------------------
+# Subnet-aware ionic device selection for Mooncake
+# ---------------------------------------------------------------------------
+
+def _get_ionic_subnet_map() -> dict[str, str]:
+    """Build device→subnet map by reading GID tables from sysfs.
+
+    Returns dict like ``{"ionic_0": "178", "ionic_2": "177", ...}`` where the
+    value is the third octet of the IPv4-mapped GID (the /24 subnet ID).
+    Only devices with IPv4-mapped GIDs (created by ``setup_ionic_network.sh``)
+    are included — devices without IPv4 are skipped.
+    """
+    subnet_map: dict[str, str] = {}
+    for i in range(8):
+        dev = f"ionic_{i}"
+        gid_dir = f"/sys/class/infiniband/{dev}/ports/1/gids"
+        if not os.path.isdir(gid_dir):
+            continue
+        for idx in range(16):
+            try:
+                with open(f"{gid_dir}/{idx}") as f:
+                    gid_hex = f.read().strip()
+            except (OSError, IOError):
+                break
+            if not gid_hex or "ffff:" not in gid_hex:
+                continue
+            parts = gid_hex.split(":")
+            if len(parts) >= 8:
+                try:
+                    lo = int(parts[7], 16)
+                    subnet_octet = str(lo >> 8)  # byte[14] = third IPv4 octet
+                    subnet_map[dev] = subnet_octet
+                    break
+                except (ValueError, IndexError):
+                    continue
+    return subnet_map
+
+
+def get_mooncake_ionic_device(gpu_id: int) -> Optional[str]:
+    """Select the ionic device for a GPU, auto-matching by GID subnet.
+
+    Mooncake binds each process to ONE ionic device via
+    ``TransferEngine.initialize(hostname, "P2PHANDSHAKE", "rdma", device)``.
+    When ``--mooncake-ib-device`` is not set, this function auto-selects a
+    device by reading the GID subnet table — equivalent to what MoRI's
+    ``MatchGpuAndNic`` + ``SearchBySubnet`` does in C++.
+
+    Both nodes must have IPv4 assigned (``setup_ionic_network.sh``) so that
+    the GID tables contain IPv4-mapped entries with subnet information.
+
+    Returns device name (e.g. ``"ionic_3"``) or None if no ionic found.
+    """
+    subnet_map = _get_ionic_subnet_map()
+    if not subnet_map:
+        return None
+
+    devs = sorted(subnet_map.keys(), key=lambda d: subnet_map[d])
+    if gpu_id < len(devs):
+        dev = devs[gpu_id % len(devs)]
+        logger.info(
+            "Mooncake ionic auto-select: GPU %d → %s (subnet %s)",
+            gpu_id, dev, subnet_map[dev],
+        )
+        return dev
+    return devs[0] if devs else None
 
 
 # ---------------------------------------------------------------------------
@@ -84,24 +181,55 @@ _IONIC_MR_CHUNK = int(os.environ.get("MOONCAKE_IONIC_MR_CHUNK_MB", "190")) * 102
 class _StagingEngineWrapper:
     """Thin proxy around MooncakeTransferEngine that stages GPU↔DRAM.
 
-    Transfers go through DRAM staging with chunked ibv_reg_mr registration
-    to stay within ionic's ~250 MB per-device MR limit.  Each chunk is
-    registered, transferred via RDMA, then immediately unregistered so the
-    MR slot can be reused for the next chunk.
+    Transfers go through DRAM staging with persistent MR registration
+    for known staging buffers (pre-registered once during init), falling
+    back to chunked register/deregister for unknown buffers.
     """
 
     def __init__(self, real_engine, staging: _RocmDramStaging):
         self._real = real_engine
         self._staging = staging
         self._mr_lock = __import__("threading").Lock()
+        # Range-based MR tracking: list of (start, end) tuples
+        self._registered_ranges: list = []
 
     def __getattr__(self, name):
         return getattr(self._real, name)
 
-    def _chunked_rdma_write(
+    def register_staging_buffer(self, host_ptr: int, length: int):
+        """Pre-register a DRAM staging buffer for persistent MR reuse.
+
+        Registers in ionic-safe chunks but tracks by range so any
+        sub-region transfer hits the persistent MR without re-registration.
+        """
+        chunk = _IONIC_MR_CHUNK
+        offset = 0
+        while offset < length:
+            n = min(chunk, length - offset)
+            addr = host_ptr + offset
+            ret = self._real.register(addr, n)
+            if ret == 0:
+                self._registered_ranges.append((addr, addr + n))
+            offset += n
+
+    def _is_registered(self, addr: int, length: int) -> bool:
+        """Check if [addr, addr+length) is fully covered by a pre-registered range."""
+        end = addr + length
+        for rstart, rend in self._registered_ranges:
+            if addr >= rstart and end <= rend:
+                return True
+        return False
+
+    def _rdma_write(
         self, session_id: str, host_ptr: int, peer_ptr: int, length: int
     ) -> int:
-        """Register → RDMA write → unregister in ionic-safe chunks."""
+        """RDMA write — skip reg/dereg for pre-registered staging buffers."""
+        if self._is_registered(host_ptr, length):
+            ret = self._real.transfer_sync(session_id, host_ptr, peer_ptr, length)
+            if ret < 0:
+                logger.error("RDMA write failed (persistent MR): ret=%d", ret)
+            return ret
+
         chunk = _IONIC_MR_CHUNK
         offset = 0
         while offset < length:
@@ -113,10 +241,7 @@ class _StagingEngineWrapper:
                 ret = self._real.transfer_sync(session_id, src, dst, n)
                 self._real.deregister(src)
             if ret < 0:
-                logger.error(
-                    "Chunked RDMA write failed at offset %d/%d (ret=%d)",
-                    offset, length, ret,
-                )
+                logger.error("RDMA write failed at offset %d/%d (ret=%d)", offset, length, ret)
                 return ret
             offset += n
         return 0
@@ -143,7 +268,7 @@ class _StagingEngineWrapper:
         self._staging.sync()
 
         for host_ptr, peer, length in zip(host_ptrs, peer_buffer_addresses, lengths):
-            ret = self._chunked_rdma_write(session_id, host_ptr, peer, length)
+            ret = self._rdma_write(session_id, host_ptr, peer, length)
             if ret < 0:
                 return ret
         return 0
@@ -153,7 +278,7 @@ class _StagingEngineWrapper:
     ) -> int:
         host_ptr = self._resolve_host_ptr(buffer, length)
         self._staging.sync()
-        return self._chunked_rdma_write(
+        return self._rdma_write(
             session_id, host_ptr, peer_buffer_address, length
         )
 
@@ -217,12 +342,11 @@ def patch_mooncake_for_rocm():
     _orig_recv_poll = MooncakeKVReceiver.poll
 
     # ---- 1. MooncakeKVManager.__init__ --------------------------------------
+    # Note: get_ib_devices_for_gpu is patched eagerly at import time (above),
+    # not here, because init_mooncake_transfer_engine() runs before this point.
     def _patched_mgr_init(self, *args, **kwargs):
         self._rocm_staging = _RocmDramStaging()
         _orig_mgr_init(self, *args, **kwargs)
-        # Wrap the engine so ALL transfer calls (batch_transfer_sync,
-        # transfer_sync) go through DRAM staging automatically.
-        # The real singleton is not mutated — only self.engine is replaced.
         self.engine = _StagingEngineWrapper(self.engine, self._rocm_staging)
         logger.info("ROCm staging: engine wrapped with DRAM staging proxy")
 
@@ -234,16 +358,31 @@ def patch_mooncake_for_rocm():
     def _patched_register(self):
         staging: _RocmDramStaging = self._rocm_staging
 
-        # KV buffers → DRAM staging mirrors
+        # KV buffers → DRAM staging mirrors + pre-register MRs
         if self.kv_args.kv_data_ptrs and self.kv_args.kv_data_lens:
             for gpu_ptr, data_len in zip(
                 self.kv_args.kv_data_ptrs, self.kv_args.kv_data_lens
             ):
                 staging.create(gpu_ptr, data_len)
-            logger.info(
-                "ROCm staging: created %d KV DRAM mirrors",
-                len(self.kv_args.kv_data_ptrs),
-            )
+            # Pre-register all staging buffers for persistent MR reuse.
+            # This eliminates per-transfer ibv_reg_mr/ibv_dereg_mr overhead
+            # (~3.2ms per chunk on ionic). The MR stays registered for the
+            # lifetime of the server.
+            wrapper = self.engine
+            if hasattr(wrapper, "register_staging_buffer"):
+                for gpu_ptr in self.kv_args.kv_data_ptrs:
+                    if gpu_ptr in staging.buffers:
+                        _, host_base, buf_size = staging.buffers[gpu_ptr]
+                        wrapper.register_staging_buffer(host_base, buf_size)
+                logger.info(
+                    "ROCm staging: pre-registered %d KV MRs (persistent, skip per-xfer reg/dereg)",
+                    len(self.kv_args.kv_data_ptrs),
+                )
+            else:
+                logger.info(
+                    "ROCm staging: created %d KV DRAM mirrors (no persistent MR)",
+                    len(self.kv_args.kv_data_ptrs),
+                )
 
         # Aux buffers — small CPU/DRAM, register directly
         if self.kv_args.aux_data_ptrs and self.kv_args.aux_data_lens:

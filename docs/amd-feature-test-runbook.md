@@ -2,7 +2,7 @@
 
 > Reproducible, end-to-end validation of every Dynamo feature on AMD Instinct GPUs.  
 > **Tested on**: MI355X with Pensando Pollara 400 ionic NICs, ROCm 7.2, SGLang 0.5.9  
-> **Last updated**: 2026-04-01
+> **Last updated**: 2026-04-05
 
 ---
 
@@ -292,46 +292,44 @@ curl -s http://localhost:8000/v1/chat/completions \
 
 MoRI RDMA requires **every ionic port to have an IPv4 address**. Without IPv4, the RDMA GID table lacks IPv4-mapped entries and `ibv_modify_qp` fails with `EINVAL`, causing silent process death. This is the most common cause of MoRI disagg failures.
 
+> **What's automated vs manual:**
+>
+> | Step | Status | Notes |
+> |------|:------:|-------|
+> | Fix libionic ABI | **Auto** via `bl_start_container()` | `docker cp` host lib into container |
+> | Assign IPv4 to ionic ports | **Manual** (run once per node) | `setup_ionic_network.sh` — creates GID table entries |
+> | Cross-subnet NIC matching | **Auto** via `SearchBySubnet` | MoRI responder auto-picks same-subnet NIC for each QP |
+> | MoRI patches (CQE + prewarm + subnet) | **Auto** via `bl_apply_mori_patches()` | Applied at container startup by `benchmark_lib.sh` |
+>
+> You do NOT need to manually figure out which `ionic_N` matches between nodes.
+> Just assign IPv4 on all ports, pass all 8 devices, and MoRI handles the rest.
+
 **Step 1: Fix ionic driver ABI** (from HOST, after `docker run`):
 
 ```bash
-# Use docker cp — bind-mount (-v) is unreliable with symlinks (see "Launch Container" above)
 HOST_LIB=$(ls /usr/lib/x86_64-linux-gnu/libionic.so.1.1.* | head -1)
 docker cp "$HOST_LIB" <container>:/usr/lib/x86_64-linux-gnu/libionic.so.1
-
-# Or use the helper:
-bash scripts/benchmark/setup_network.sh --fix-abi <container>
 
 # Verify INSIDE container:
 ibv_devinfo 2>&1 | grep hca_id   # must show 8 devices, no ABI warnings
 ```
 
-**Step 2: Assign IPv4 addresses to ALL ionic ports on EVERY node**:
+> This is done automatically by `bl_start_container()` in `benchmark_lib.sh`.
 
-The setup script auto-detects ionic interfaces and assigns subnets based on GID prefixes,
-so it works on any MI355X hardware regardless of interface naming:
+**Step 2: Assign IPv4 addresses to ALL ionic ports on EVERY node** (run once):
 
 ```bash
 # Run on EACH node — auto-detects node ID from hostname
 bash dynamo/scripts/setup_ionic_network.sh
 
-# Or specify node ID explicitly (must be unique per node, 1-254)
-bash dynamo/scripts/setup_ionic_network.sh --node-id 99
+# Verify: must show 8/8 IPv4 addresses
+bash dynamo/scripts/setup_ionic_network.sh --verify
 ```
 
-The script reads each ionic device's GID subnet prefix from sysfs and derives a unique IP subnet,
-ensuring devices on the same physical switch get the same IP subnet across nodes.
+This creates IPv4-mapped GID entries in each device's GID table, which
+`SearchBySubnet` reads at runtime to match subnets between nodes.
 
-**Step 3: Verify cross-node connectivity** on all 8 paths:
-
-```bash
-# From node A, ping node B on each subnet
-for subnet in 20 21 22 23 24 25 26 27; do
-    ping -c 1 -W 1 192.168.${subnet}.<NODE_B_ID> && echo "subnet $subnet: OK" || echo "subnet $subnet: FAIL"
-done
-```
-
-**Step 4: Verify RDMA GIDs** show IPv4-mapped entries:
+**Step 3: Verify RDMA GIDs** show IPv4-mapped entries:
 
 ```bash
 ibv_devinfo -d ionic_0 -v 2>&1 | grep GID
@@ -339,20 +337,26 @@ ibv_devinfo -d ionic_0 -v 2>&1 | grep GID
 # If only link-local (fe80::) and subnet (fd93::) GIDs appear, IPv4 is NOT configured
 ```
 
-> **Automated setup**: Use the provided script to configure all steps automatically:
-> ```bash
-> # On each node (auto-detects node ID from hostname):
-> bash dynamo/scripts/setup_ionic_network.sh
+**Step 4 (optional): Verify subnet sets match between nodes**:
+
+```bash
+# Both nodes must have the same 8 subnets (order WILL differ — that's OK)
+for i in 0 1 2 3 4 5 6 7; do
+    cat /sys/class/infiniband/ionic_$i/ports/1/gids/1 | cut -d: -f4
+done | sort
+# Compare output between nodes — must be identical sorted set
+```
+
+> **How cross-subnet matching works:** Each node's `ionic_N` maps to different
+> PCI addresses and subnets. In EP8+DPA disagg (8×8 connections), the decode
+> node's `RegEndpoint` handler calls `SearchBySubnet(initiator_gid)` which
+> extracts byte[14] from the IPv4-mapped GID (the `/24` subnet octet) and
+> scans all local devices' GID tables to find a matching NIC. This replaces
+> the old manual process of finding matching device pairs between nodes.
 >
-> # Or specify node ID explicitly:
-> bash dynamo/scripts/setup_ionic_network.sh --node-id 99
->
-> # Verify configuration:
-> bash dynamo/scripts/setup_ionic_network.sh --verify
->
-> # Test cross-node connectivity:
-> bash dynamo/scripts/setup_ionic_network.sh --verify --remote-id 100
-> ```
+> **Prerequisite:** IPv4 must be assigned first (`setup_ionic_network.sh`).
+> Without IPv4, no IPv4-mapped GIDs exist and `SearchBySubnet` has nothing
+> to match against.
 
 > **Troubleshooting**: If `ibv_modify_qp` fails with `Invalid argument` or processes die with
 > `RuntimeError: std::bad_cast`, the most likely cause is missing IPv4 addresses on ionic ports.
@@ -370,7 +374,7 @@ python3 -m dynamo.sglang --model-path Qwen/Qwen3-0.6B --tp-size 1 --trust-remote
     --host 0.0.0.0 \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend mori \
-    --disaggregation-ib-device <PREFILL_IONIC_DEV>
+    --disaggregation-ib-device ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
 ```
 
 **Decode node** (points to prefill's etcd/NATS):
@@ -383,12 +387,12 @@ python3 -m dynamo.sglang --model-path Qwen/Qwen3-0.6B --tp-size 1 --trust-remote
     --host 0.0.0.0 \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend mori \
-    --disaggregation-ib-device <DECODE_IONIC_DEV>
+    --disaggregation-ib-device ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
 ```
 
 > **Critical flags**:
 > - `--host 0.0.0.0` — required; SGLang defaults to `127.0.0.1` which blocks cross-node bootstrap
-> - `--disaggregation-ib-device` — must be a subnet-matched ionic device (see above)
+> - `--disaggregation-ib-device` — pass ALL 8 ionic devices; `SearchBySubnet` auto-matches subnets (no need to manually find matching pairs)
 
 **Verified results** (Qwen3-0.6B, 2× MI355X):
 
@@ -483,6 +487,11 @@ HIP_VISIBLE_DEVICES=0 python3 -m dynamo.sglang \
 > - `UCX_TLS=rc_v,tcp` enables RDMA data path + TCP control plane
 > - `SGLANG_USE_AITER=0` + `--attention-backend triton` avoids aiter JIT segfaults on gfx950
 > - Data path: GPU → hipMemcpy D2H → DRAM → RDMA WRITE → DRAM → hipMemcpy H2D → GPU
+>
+> **Prerequisites (ionic-specific)**:
+> - Deploy vendor-aware UCX 1.12: `docker cp ucx-1.12/build_ionic/src/uct/ib/.libs/libuct_ib.so.0.0.0 <container>:/usr/lib/x86_64-linux-gnu/ucx/libuct_ib.so.0.0.0`
+> - Deploy updated `nixl_rocm_staging.py` (subnet-aware device selection)
+> - When using `sglang_router`: pass real IP for `--prefill` (not `127.0.0.1`)
 
 ---
 
@@ -641,8 +650,8 @@ for conc in [1, 4, 8]:
 | `ibv_modify_qp INIT->RTR failed: Invalid argument` | ionic RDMA QP cannot connect — no matching IPv4 GID between local and remote devices | Assign matching IPv4 subnets per interface (same interface name = same subnet). Verify with `ibv_devinfo -v \| grep GID` — must show `::ffff:192.168.X.Y` entries |
 | MoRI hangs during init | Ionic subnet mismatch between nodes | Match subnets per Ionic Subnet Matching section |
 | `no active messages transport ... local IPv6 remote IPv4` | UCX transport mismatch on ionic | `UCX_TLS=rc_v,tcp` |
-| **Mooncake `Failed to modify QP to RTR`** | Mooncake auto-pairs ionic devices by index (ionic_0↔ionic_0), but devices at the same index may be on **different subnets** across nodes | Specify `--mooncake-ib-device ionic_N` where `ionic_N` has matching GID subnet on both nodes. Verify with: `cat /sys/class/infiniband/ionic_N/ports/1/gids/1` — the 4th hex group must match |
-| **Mooncake `received packet mismatch` / `Cannot make connection`** | Same as above — auto-discovery tries all 8 ionic devices and fails on mismatched ones | Use `--mooncake-ib-device` to restrict to matching devices only |
+| **Mooncake `Failed to modify QP to RTR`** | Mooncake auto-pairs ionic devices by index (ionic_0↔ionic_0), but devices at the same index may be on **different subnets** across nodes | **Auto-fixed** by `mooncake_rocm_staging.py` — `get_mooncake_ionic_device()` reads GID tables and selects device by subnet. No `--mooncake-ib-device` needed. |
+| **Mooncake `received packet mismatch` / `Cannot make connection`** | Same as above — auto-discovery tries all 8 ionic devices and fails on mismatched ones | **Auto-fixed** by ROCm staging patch. If still failing, verify IPv4 is assigned (`setup_ionic_network.sh --verify`). |
 | **`hostname -I` returns ionic IP, not management IP** | ionic interfaces with IPv4 configured appear first in `hostname -I` output | Use `ip route get 1.1.1.1 \| awk '/src/ {print $7}'` for management IP instead of `hostname -I` |
 
 ### ionic RDMA Memory Registration Limits
@@ -661,7 +670,10 @@ for conc in [1, 4, 8]:
 | **DEP8 decode OOM during CUDA graph capture** | Stale docker containers hold GPU VRAM. DEP8 with `dp-size=8` needs ~216 GB/GPU; residual VRAM from old containers causes OOM at graph capture. | **Always `docker rm -f $(docker ps -aq)` on ALL nodes before DEP8 benchmarks.** Verify with `amd-smi monitor --gpu all` — VRAM should be < 5 GB before launching. |
 | **DEP8 decode `RuntimeError: unknown parameter type`** | Secondary crash after OOM corrupts DP-attention state. The `all_gather` in `scheduler_dp_attn_mixin.py:93` fails because some DP workers died from OOM. | Fix the OOM first (clean stale containers). If OOM is resolved, this error disappears. |
 | DEP8 decode crashes at MoRI RDMA init | Missing InferenceX MoRI environment variables for EP mode | Set all required env vars from InferenceX `env.sh`: `MORI_SHMEM_MODE=ISOLATION`, `MORI_EP_LAUNCH_CONFIG_MODE=AUTO`, `MORI_IO_QP_MAX_SEND_WR=16384`, `MORI_IO_QP_MAX_CQE=32768`, `MORI_IO_QP_MAX_SGE=4` |
-| EP/DP disagg KV transfer fails (`ibv_modify_qp` timeout) | Same ionic subnet mismatch as above, but via `--disaggregation-ib-device` | Specify only matching ionic devices in `--disaggregation-ib-device`. Auto-detect matching devices using GID subnet prefix (4th hex group in `/sys/class/infiniband/ionic_N/ports/1/gids/1`). |
+| EP/DP disagg KV transfer fails (`ibv_modify_qp` timeout) | ionic subnet mismatch — PCI topology selects wrong-subnet NIC for non-diagonal GPU pairs | **Auto-fixed** by `SearchBySubnet` (mori\_patches.py patch 3). Pass all 8 devices in `--disaggregation-ib-device`; MoRI selects the matching subnet automatically. |
+| **EP8+DPA disagg hangs after first request** | ionic CQE opcode bug: failed RDMA WRITE CQE reported as `IBV_WC_SEND` (opcode=0) instead of `IBV_WC_RDMA_WRITE` (opcode=1). MoRI NotifManager routes to wrong handler, transfer status never updates → decode waits forever. | Apply CQE opcode fix in `mori/src/io/rdma/backend_impl.cpp:ProcessOneCqe` — check `wr_id > 0x100000` to distinguish misreported WRITE from true SEND. See `ionic-rdma-fixes.md` Layer 4. |
+| **EP8+DPA disagg `ibv_modify_qp` timeout on specific nodes** | Stale ionic IPv4 addresses pollute GID table. MoRI picks GID with old subnet IP, remote node doesn't have that subnet. | Run `setup_ionic_network.sh` which now auto-removes stale IPs. Verify with `ibv_devinfo -d ionic_N -v \| grep ffff` — should show only one IPv4 GID per device. |
+| **EP8+DPA disagg `NotifManager send cqe failed` with high PFC pause** | Previously caused by cross-subnet RDMA failures (status 12) cascading into CQE flush (status 5). PFC pause frames were a symptom, not the cause. | **Largely resolved** by cross-subnet fix (patch 3). CQE opcode fix (patch 1) handles remaining transient failures. If still seen, check PFC with `ethtool -S <iface> \| grep pripause`. |
 
 ### Dynamo Frontend Issues
 
@@ -843,8 +855,15 @@ python3 -m dynamo.frontend --http-port 8000 --router-mode round-robin
 | **Mooncake RDMA QP mismatch across nodes** | Auto-discovery pairs ionic by index, but subnets differ per-node | Specify `--mooncake-ib-device ionic_N` with matching subnet | **Fixed** |
 | **EP/DP DEP8 crashes with `MORI_DISABLE_AUTO_XGMI=1`** | XGMI disabled prevents intra-node MoRI A2A for expert parallel | Remove `MORI_DISABLE_AUTO_XGMI=1` for EP/DP configs | **Fixed** |
 | **EP/DP DEP8 missing MoRI env vars** | `MORI_SHMEM_MODE`, `MORI_EP_LAUNCH_CONFIG_MODE`, QP limits not set | Copy all env vars from InferenceX `env.sh` | **Fixed** |
+| **EP8+DPA ionic CQE opcode misreport** | ionic reports failed RDMA WRITE as `IBV_WC_SEND`; MoRI can't update transfer status → hang | `backend_impl.cpp` CQE fix: check `wr_id > 0x100000`. Auto-applied by `mori_patches.py` | **Fixed** |
+| **EP8+DPA session creation latency** | 61 layers × 2 decode → 122 sessions created lazily during first WRITE, 4x slower | Pre-warm sessions in `_add_remote_peer`. Auto-applied by `mori_patches.py` | **Fixed** |
+| **EP8+DPA env var not inherited by workers** | `SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK` set in shell, not inherited by spawned processes | Set via Docker `-e` flag in `BL_DOCKER_ENV_ARGS` | **Fixed** |
+| **EP8+DPA cross-subnet RDMA failure** | ionic only supports same-subnet RDMA; `MatchGpuAndNic` PCI topology selects wrong-subnet NIC for non-diagonal GPU pairs | `SearchBySubnet(remoteGid)` overrides topology pick using IPv4-mapped GID byte\[14\]. Auto-applied by `mori_patches.py` patch 3 | **Fixed** |
 | **`hostname -I` returns ionic IP** | ionic interface with IPv4 appears first | Use `ip route get 1.1.1.1 \| awk '/src/ {print $7}'` | **Fixed** |
 | **Dynamo frontend port conflict** | Frontend and worker on same node both bind port 8000 | Use `--http-port 9000` for frontend when co-located with worker | **Fixed** |
+| **RIXL UCX `ibv_reg_mr` EINVAL on ionic** | UCT hardcodes `IBV_ACCESS_REMOTE_ATOMIC`; ionic rejects | Vendor-aware UCX 1.12 build: strip for `vendor_id==0x1dd8` only. Deploy `ucx-1.12/build_ionic/libuct_ib.so` | **Fixed** |
+| **RIXL cross-subnet device selection** | UCX picks mismatched-subnet ionic devices | `_get_ionic_device_subnet_map()` in `nixl_rocm_staging.py` | **Fixed** |
+| **RIXL bootstrap `Connection refused`** | `sglang_router --prefill 127.0.0.1` → decode can't reach prefill port 8998 | Use real IP: `--prefill http://<REAL_IP>:8000` | **Fixed** |
 | aiter JIT ~135s | First inference triggers HIP kernel JIT | Warmup request; allow 10+ min | **Expected** |
 | CUDA graph capture ~120s | SGLang graph capture for batch sizes 1–512 | Expected on ROCm; just wait | **Expected** |
 | **Mooncake RDMA throughput < MoRI** | Chunked MR overhead (~2.8s TTFT) + single ionic device | Known limitation; MoRI is recommended for MI355X production | **Known** |

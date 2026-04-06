@@ -201,6 +201,14 @@ for i in 0 1 2 3 4 5 6 7; do
     fi
 
     target_ip="192.168.${subnet}.${NODE_ID}/24"
+
+    # Remove stale IPs on non-matching subnets (prevents GID table pollution for MoRI RDMA)
+    stale_ips=$(ip -4 addr show "$iface" 2>/dev/null | grep "inet 192.168\." | grep -v "192.168.${subnet}\." | awk '{print $2}' || true)
+    for stale in $stale_ips; do
+        ip addr del "$stale" dev "$iface" 2>/dev/null || true
+        echo "  DEL: ionic_$i ($iface) removed stale $stale"
+    done
+
     existing=$(ip -4 addr show "$iface" 2>/dev/null | grep "192.168.${subnet}\." | head -1 || true)
 
     if [ -n "$existing" ]; then

@@ -26,6 +26,11 @@ BL_RESULTS_DIR="${BL_RESULTS_DIR:-/workspace/dynamo/docs/infx_bench_results}"
 BL_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BL_RANDOM_RANGE_RATIO=0.8
 
+if [[ ! -d "$BL_WORKSPACE/dynamo" ]]; then
+    echo "WARNING: BL_WORKSPACE=$BL_WORKSPACE does not contain dynamo/ — VAST may not be mounted on this host"
+    echo "  Run preflight to check all nodes: bash preflight_check.sh <node1> <node2> ..."
+fi
+
 # Config-driven variables (populated by bl_load_config or set externally)
 BL_PREFILL_FLAGS="${BL_PREFILL_FLAGS:-}"
 BL_DECODE_FLAGS="${BL_DECODE_FLAGS:-}"
@@ -74,7 +79,15 @@ bl_start_container() {
     if [[ -n "$host_lib" ]]; then
         $BL_SSH "$node" "docker cp $host_lib $name:/usr/lib/x86_64-linux-gnu/libionic.so.1" 2>/dev/null
     fi
+    # Apply MoRI patches (CQE opcode fix + session pre-warming)
+    bl_apply_mori_patches "$node" "$name"
     echo "  Container $name on $node"
+}
+
+bl_apply_mori_patches() {
+    local node=$1 name=$2
+    $BL_SSH "$node" "docker cp $BL_WORKSPACE/dynamo/scripts/mori_patches.py $name:/tmp/ 2>/dev/null && \
+        docker exec $name python3 /tmp/mori_patches.py 2>/dev/null" 2>/dev/null || true
 }
 
 bl_cleanup() {
@@ -173,9 +186,7 @@ etcd --listen-client-urls http://0.0.0.0:2379 --advertise-client-urls http://\${
 nats-server -p 4222 -js --client_advertise \${MY_IP}:4222 > /tmp/nats.log 2>&1 &
 sleep 3
 python3 -m dynamo.frontend \
-    --http-port 8000 --router-mode kv --router-kv-events \
-    --router-track-active-blocks --router-track-prefill-tokens \
-    --router-queue-policy fcfs --enforce-disagg --request-plane tcp \
+    --http-port 9000 --router-mode round-robin --request-plane tcp \
     > /tmp/frontend.log 2>&1 &
 sleep 2"
     fi
@@ -189,7 +200,7 @@ export ETCD_ENDPOINTS=http://${etcd_ip}:2379 NATS_SERVER=nats://${etcd_ip}:4222
 ${startup}
 python3 -m dynamo.sglang \
     --model-path $BL_MODEL --trust-remote-code \
-    --attention-backend aiter --kv-cache-dtype fp8_e4m3 --page-size 16 \
+    --page-size 16 \
     --disaggregation-mode prefill --disaggregation-transfer-backend mori \
     --disaggregation-ib-device $BL_IBDEVICES --host 0.0.0.0 \
     $BL_PREFILL_FLAGS \
@@ -208,7 +219,7 @@ export PYTHONHASHSEED=0
 export ETCD_ENDPOINTS=http://${etcd_ip}:2379 NATS_SERVER=nats://${etcd_ip}:4222
 python3 -m dynamo.sglang \
     --model-path $BL_MODEL --trust-remote-code \
-    --attention-backend aiter --kv-cache-dtype fp8_e4m3 --page-size 16 \
+    --page-size 16 \
     --disaggregation-mode decode --disaggregation-transfer-backend mori \
     --disaggregation-ib-device $BL_IBDEVICES --host 0.0.0.0 \
     $BL_DECODE_FLAGS \
@@ -224,9 +235,10 @@ bl_run_bench() {
     local num_prompts=$((conc * 10))
     local warmups=$((conc * 2))
     [[ $warmups -gt 512 ]] && warmups=512
-    echo ">>> [$tag] c=$conc ISL=$isl OSL=$osl on $node:$port (${num_prompts} prompts, ${warmups} warmup)"
+    local backend="${BL_BENCH_BACKEND:-openai}"
+    echo ">>> [$tag] c=$conc ISL=$isl OSL=$osl on $node:$port (${num_prompts} prompts, ${warmups} warmup, backend=$backend)"
     $BL_SSH "$node" "docker exec $BL_CONTAINER python3 $BL_BENCH_SCRIPT \
-        --backend openai \
+        --backend $backend \
         --base-url http://0.0.0.0:${port} \
         --model $BL_MODEL \
         --dataset-name random \
