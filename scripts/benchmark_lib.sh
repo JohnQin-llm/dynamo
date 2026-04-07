@@ -200,7 +200,6 @@ export ETCD_ENDPOINTS=http://${etcd_ip}:2379 NATS_SERVER=nats://${etcd_ip}:4222
 ${startup}
 python3 -m dynamo.sglang \
     --model-path $BL_MODEL --trust-remote-code \
-    --page-size 16 \
     --disaggregation-mode prefill --disaggregation-transfer-backend mori \
     --disaggregation-ib-device $BL_IBDEVICES --host 0.0.0.0 \
     $BL_PREFILL_FLAGS \
@@ -219,7 +218,6 @@ export PYTHONHASHSEED=0
 export ETCD_ENDPOINTS=http://${etcd_ip}:2379 NATS_SERVER=nats://${etcd_ip}:4222
 python3 -m dynamo.sglang \
     --model-path $BL_MODEL --trust-remote-code \
-    --page-size 16 \
     --disaggregation-mode decode --disaggregation-transfer-backend mori \
     --disaggregation-ib-device $BL_IBDEVICES --host 0.0.0.0 \
     $BL_DECODE_FLAGS \

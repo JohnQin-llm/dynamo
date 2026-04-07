@@ -103,6 +103,13 @@ impl PrefillRouter {
             "Built bootstrap_info upfront before prefill"
         );
 
+        // u32::MAX is the sentinel for "let SGLang DP controller decide"
+        let prefill_dp_rank = if dp_rank == u32::MAX {
+            None
+        } else {
+            Some(dp_rank)
+        };
+
         PrefillResolveDecision::Resolved {
             worker_id,
             dp_rank,
@@ -110,7 +117,7 @@ impl PrefillRouter {
                 bootstrap_host: host,
                 bootstrap_port: port,
                 bootstrap_room,
-                prefill_dp_rank: Some(dp_rank),
+                prefill_dp_rank,
             },
         }
     }
@@ -278,7 +285,12 @@ impl PrefillRouter {
                     r.peek_next_worker()
                 }
                 .ok_or_else(|| anyhow::anyhow!("No workers available for prefill"))?;
-                Ok((worker_id, 0))
+                // Use u32::MAX as sentinel for "unset" — the Python prefill handler
+                // converts this to None, so SGLang's DP controller uses its own
+                // round_robin to distribute across DP ranks instead of pinning to rank 0.
+                // The actual dp_rank is reported back in the prefill response's
+                // disaggregated_params and propagated to decode via BootstrapInfo.
+                Ok((worker_id, u32::MAX))
             }
         }
     }

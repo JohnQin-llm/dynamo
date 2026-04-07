@@ -578,39 +578,54 @@ AMD's `models.yaml` did not set this flag, triggering the dynamic allocation pat
   (InferenceX uses `round_robin`, not `follow_bootstrap_room`)
 - page_size, stream_output, dispatch trickle: all disproved
 
-### Remaining Gap at c=128
+### c=128 Gap: Root Cause and Fix (2026-04-07)
 
-Dynamo shows -28% throughput vs SGLang at c=128 (2394 vs 3332 tok/s).
-Decode scheduler stats reveal the difference:
+**Root cause: `SimpleRouter` dp_rank hardcoded to 0 (upstream NVIDIA bug)**
 
+`execution.rs` line 281 in `query_prefill_worker`:
+```rust
+InnerPrefillRouter::SimpleRouter(r) => {
+    ...
+    Ok((worker_id, 0))  // dp_rank always 0 for ALL requests
+}
 ```
-Dynamo c=128:  running=7.3  transfer=7.9  TPOT=23.77ms  tput/rank=305
-SGLang c=128:  running=11.7 transfer=3.0  TPOT=27.06ms  tput/rank=434
-```
 
-SGLang has 60% more running requests (11.7 vs 7.3) despite higher TPOT.
-The bottleneck is `transfer-req=7.9` in Dynamo (vs 3.0 in SGLang) — nearly
-50% of per-rank slots occupied by requests waiting for KV transfer. This
-suggests KV transfer throughput is the limiting factor at high concurrency,
-not the frontend pipeline. Possible causes:
-- MoRI RDMA QP concurrent transfer limits
-- Prefill throughput insufficient to feed 128 concurrent decode requests
-- PrefillRouter's KV-aware routing adding latency vs SGLang's random dispatch
+With `--router-mode round-robin` (default), ALL prefill requests get
+`routing.dp_rank = 0`. SGLang's DP controller (`maybe_external_dp_rank_routing`)
+sends ALL requests to rank 0 out of 8, leaving 7 ranks idle.
 
-This gap does not appear at c≤64 where Dynamo matches or exceeds SGLang.
+**Experimental proof** (sender timing probe `wait_receiver` = prefill sender
+waiting for decode receiver to bootstrap):
 
-The `transfer-req` metric counts requests where the decode receiver is created
-but KV hasn't arrived yet. Since RDMA transfer itself is ~2ms, transfer time
-is dominated by **waiting for prefill to complete** (prefill max_running=24,
-must process 128 requests in ~6 batches). SGLang also has transfer=3.0 —
-the gap is only 4.9 extra requests in Dynamo.
+| Metric | Before fix (dp_rank=0) | After fix (dp_rank=u32::MAX) | SGLang native |
+|--------|:-:|:-:|:-:|
+| wait_receiver mean | 10143ms | **4536ms** | 3062ms |
+| running-req | 5.3 | **15.6** | 6.7 |
+| Output tok/s | 1696 | **2196** | 2064 |
 
-Root cause: Dynamo's decode receiver is set up LATER than SGLang's because
-the decode request traverses PushRouter → NATS → decode worker after prefill
-is spawned (sequential), while SGLang router dispatches both via `tokio::join!`
-(parallel). This timing offset means Dynamo requests spend slightly longer in
-the "receiver ready, waiting for prefill" state. At c=128, this compounds:
-more requests are simultaneously in the transfer→prefill wait window.
+**Fix:** `Ok((worker_id, u32::MAX))` — Python prefill handler converts
+`u32::MAX` to `None`, letting SGLang's DP controller use its own round-robin
+to distribute across all 8 prefill ranks.
 
-The primary throughput limiter at c=128 is **prefill compute** (max_running=24,
-shared by both Dynamo and SGLang), not KV transfer bandwidth or routing overhead.
+**Impact scope:** Affects ALL 101 `srt-slurm` recipes with dp_size>1 and no
+explicit `router-mode: kv`. Only 5 Qwen3-32B recipes (which use `router-mode:
+kv`) are unaffected. All DeepSeek-R1 recipes on B200/GB200/GB300/H100/H200
+are affected.
+
+### Final Results (c=128, chi2863/chi2870, back-to-back)
+
+| Metric | Dynamo (all fixes) | SGLang native | Delta |
+|--------|:-:|:-:|:-:|
+| Output tok/s | **2196** | 2064 | **+6.4%** |
+| Total tok/s | **11025** | 10363 | **+6.4%** |
+| Mean TTFT | **5814ms** | 8093ms | **-28.1%** |
+| Median TTFT | **4564ms** | 7387ms | **-38.2%** |
+| P99 TTFT | **14319ms** | 19163ms | **-25.3%** |
+| Mean TPOT | 30.31ms | 23.62ms | +28.3% |
+| Median TPOT | 31.08ms | 23.54ms | +32.0% |
+| Mean E2EL | **12737ms** | 13486ms | **-5.6%** |
+| P99 E2EL | **21272ms** | 25102ms | **-15.3%** |
+
+Dynamo outperforms SGLang native at c=128: throughput +6.4%, TTFT -28%,
+E2EL -5.6%. TPOT is higher (+28%) due to larger decode batch (running=15.6
+vs 6.7), which is the expected throughput-latency trade-off.
