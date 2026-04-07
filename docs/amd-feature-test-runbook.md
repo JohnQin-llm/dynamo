@@ -14,8 +14,9 @@
 4. [Multi-Node Disaggregated Serving](#multi-node-disaggregated-serving)
 5. [Automated Test Suite](#automated-test-suite)
 6. [Benchmarking](#benchmarking)
-7. [Troubleshooting](#troubleshooting)
-8. [Results Summary](#results-summary)
+7. [InferenceX Benchmarking](#inferencex-benchmarking-production-grade)
+8. [Troubleshooting](#troubleshooting)
+9. [Results Summary](#results-summary)
 
 ---
 
@@ -624,6 +625,99 @@ for conc in [1, 4, 8]:
 | **MoRI** | 73 ms | 81.7 | `--disaggregation-transfer-backend mori --disaggregation-ib-device <dev>` |
 | **Mooncake** | 85 ms | 61.1 | `SGLANG_MOONCAKE_ROCM_STAGING=1 --disaggregation-transfer-backend mooncake` |
 | **RIXL** | — | — | `--disaggregation-transfer-backend nixl` (C++ DRAM staging, automatic) |
+
+---
+
+## InferenceX Benchmarking (Production-Grade)
+
+> Config-driven benchmarks aligned with [InferenceX](https://inferencex.com) official methodology.
+> Full parameter reference: [`benchmarks/inferencex/README.md`](../benchmarks/inferencex/README.md).
+
+### Prerequisites
+
+1. Two or more MI355X nodes with ionic NICs (IPv4 assigned, subnets matching)
+2. Docker image `amdprimus/dynamo-rocm-sglang:latest` accessible on all nodes
+3. Model weights on shared NFS (e.g. `/mnt/vast/john/huggingface/DeepSeek-R1-0528`)
+
+### Quick Start: 1P1D Concurrency Sweep
+
+```bash
+cd dynamo/scripts
+
+# SGLang native baseline (1 prefill + 1 decode, c=4,16,32,64,128)
+./run_benchmark.sh -f sglang -t 1p1d -c "4 16 32 64 128" -n chi2863,chi2870
+
+# Dynamo (same topology, same concurrencies)
+./run_benchmark.sh -f dynamo -t 1p1d -c "4 16 32 64 128" -n chi2863,chi2870
+
+# Both frameworks back-to-back (recommended for fair comparison)
+./run_benchmark.sh -f both -t 1p1d -c "4 16 32 64 128" -n chi2863,chi2870
+```
+
+### EP8+DPA (Expert Parallel + DP Attention)
+
+```bash
+# 1P1D with EP8+DPA (matches InferenceX "bottom" config)
+./run_benchmark.sh -f both -t 1p1d --ep --dp -c "4 16 64 128 256" \
+    -n chi2863,chi2870
+
+# With MTP (Multi-Token Prediction) speculative decoding
+./run_benchmark.sh -f sglang -t 1p1d --ep --dp --mtp 1 -c 1024 \
+    --isl 8192 -n chi2863,chi2870
+```
+
+### 1P2D / 2P1D Topologies
+
+```bash
+# 1 prefill + 2 decode (3 nodes required)
+./run_benchmark.sh -f both -t 1p2d -c "64 128 256" -n chi2863,chi2870,chi2900
+
+# 2 prefill + 1 decode
+./run_benchmark.sh -f both -t 2p1d -c "64 128 256" -n chi2863,chi2870,chi2900
+```
+
+### What `run_benchmark.sh` Does
+
+1. Runs preflight checks (SSH, GPU, ionic, NFS, subnet match) — skip with `--skip-preflight`
+2. Loads model config from `InferenceX/.../models.yaml` via `infx_config.py`
+3. Starts containers on all nodes (`docker run` + libionic ABI fix + MoRI patches)
+4. Launches prefill/decode workers with InferenceX-aligned flags
+5. Runs `benchmark_serving.py` at each concurrency level (num_prompts = 10 × concurrency)
+6. Saves JSON results to `docs/infx_bench_results/`
+
+### Key Configuration Files
+
+| File | Purpose |
+|------|---------|
+| `scripts/benchmark_lib.sh` | Shared functions: container management, worker launch, bench execution |
+| `scripts/infx_config.py` | Resolves `models.yaml` into shell `export` statements |
+| `InferenceX/.../models.yaml` | Model-specific flags (mem_fraction, max_running_requests, cuda_graph_bs) |
+| `InferenceX/.../env.sh` | MoRI/RCCL environment variables (17 required vars) |
+| `InferenceX/utils/bench_serving/benchmark_serving.py` | Python benchmark client (OpenAI-compatible) |
+
+### Benchmark Client Parameters (InferenceX-aligned)
+
+| Parameter | Value | Notes |
+|-----------|-------|-------|
+| `--backend` | openai | OpenAI-compatible API |
+| `--random-range-ratio` | 0.8 | 80% of ISL/OSL used as uniform range |
+| `--num-prompts` | conc × 10 | 10 requests per concurrency level |
+| `--request-rate` | inf | Closed-loop (no rate limiting) |
+| `--ignore-eos` | yes | Fixed output length |
+| `--num-warmups` | 2 × conc | Warmup before timing |
+
+### Reference Results (DeepSeek-R1-0528, EP8+DPA, MoRI, MI355X, 1P1D)
+
+| c | Dynamo tok/s | SGLang tok/s | Delta |
+|:---:|:---:|:---:|:---:|
+| 4 | 178 | 175 | +1.9% |
+| 16 | 672 | 672 | 0% |
+| 32 | 1182 | 1148 | +2.9% |
+| 64 | 2080 | 2098 | -0.9% |
+| 128 | 2196 | 2064 | **+6.4%** |
+
+> See [Performance Optimization Plan](perf-optimization-plan.md) for the full root cause
+> analysis of three upstream NVIDIA bugs found during this investigation.
 
 ---
 

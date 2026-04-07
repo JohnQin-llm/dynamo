@@ -104,6 +104,7 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         Raises:
             RuntimeError: If no bootstrap info received from prefill worker.
         """
+        _t0 = time.monotonic()
         logging.debug(f"New Request ID: {context.id()}")
         trace_id = context.trace_id
         sampling_params = self._build_sampling_params(request)
@@ -142,6 +143,10 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             # wrong when PrefillRouter routes independently of bootstrap_room.
             prefill_dp_rank = bootstrap_info.get("prefill_dp_rank")
 
+            logging.warning(
+                "disagg_timing: decode_handler before async_generate elapsed_ms=%.3f rid=%s",
+                (time.monotonic() - _t0) * 1000.0, trace_id,
+            )
             decode = await self.engine.async_generate(
                 **input_param,
                 sampling_params=sampling_params,

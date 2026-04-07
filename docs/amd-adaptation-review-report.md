@@ -200,7 +200,48 @@ The AMD adaptation of NVIDIA Dynamo spans **~15,000 lines** of additive code acr
 | `examples/backends/sglang/deploy/dgdr_autoscale_rocm.yaml` | DGDR autoscaling manifest |
 | `examples/backends/sglang/launch/rocm/mm_epd_rocm.sh` | Multimodal E/P/D launch script |
 
-### Files Modified
+---
+
+## 8. Disaggregated Serving Performance Investigation (2026-04-07 Addendum)
+
+A systematic investigation of EP8+DPA (Expert Parallel 8 + Disaggregated Prefill Attention)
+throughput gaps between Dynamo and SGLang native uncovered **three upstream NVIDIA bugs**.
+All bugs exist in the upstream `main` branch and affect NVIDIA hardware equally, but were
+masked by NVIDIA's `srt-slurm` recipes using fixed bootstrap ports.
+
+### Bugs Found and Fixed
+
+| Bug | Severity | Root Cause | Fix | Impact |
+|-----|----------|------------|-----|--------|
+| Bootstrap port race | **CRITICAL** | `_reserve_disaggregation_bootstrap_port()` releases socket before bootstrap server binds | Sentinel socket with `SO_REUSEADDR` + fixed port in `models.yaml` | Decode `query_prefill_dp_ranks` returns `Connection refused` → all requests stuck |
+| SimpleRouter dp_rank=0 | **CRITICAL** | `Ok((worker_id, 0))` sends ALL prefill to DP rank 0 | `Ok((worker_id, u32::MAX))` → SGLang DP controller round-robins | 7 of 8 prefill ranks idle at c≥64 |
+| PrefillRouter phase barrier | **MEDIUM** | `record_worker_full` checks `self.phase()` under barrier | Phase-independent `record_prefill_worker`/`record_decode_worker` | ~10% throughput loss |
+
+### Performance Results (DeepSeek-R1-0528, EP8+DPA, MoRI, MI355X, 1P1D, c=128)
+
+| Metric | Dynamo (all fixes) | SGLang native | Delta |
+|--------|:-:|:-:|:-:|
+| Output tok/s | **2196** | 2064 | **+6.4%** |
+| Mean TTFT | **5814ms** | 8093ms | **-28.1%** |
+| P99 E2EL | **21272ms** | 25102ms | **-15.3%** |
+
+Full analysis: [`perf-optimization-plan.md`](perf-optimization-plan.md)
+
+### Files Changed (Performance Investigation)
+
+| File | Changes |
+|------|---------|
+| `components/src/dynamo/sglang/args.py` | Sentinel socket for bootstrap port reservation |
+| `components/src/dynamo/sglang/init_llm.py` | Release sentinel before Engine creation |
+| `lib/llm/src/kv_router/prefill_router/execution.rs` | dp_rank `0` → `u32::MAX` sentinel |
+| `lib/llm/src/kv_router/prefill_router/mod.rs` | Phase barrier removal, timing probes |
+| `lib/llm/src/kv_router/prefill_router/types.rs` | `#[derive(Debug)]` for PrefillResolveDecision |
+| `lib/llm/src/protocols/common/preprocessor.rs` | `BootstrapInfo.prefill_dp_rank` field |
+| `InferenceX/benchmarks/multi_node/amd_utils/models.yaml` | `--disaggregation-bootstrap-port 30001` |
+
+---
+
+### Files Modified (ROCm Adaptation)
 
 | File | Changes |
 |------|---------|

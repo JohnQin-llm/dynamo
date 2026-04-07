@@ -367,9 +367,16 @@ The earlier analysis correctly identified that `disagg_prefill_dp_rank` was
 missing, but the proposed fix (`dp_rank` from routing = decode rank) was wrong.
 The issue is deeper: a `bootstrap_room` alignment mismatch.
 
-### CONFIRMED Root Cause: `bootstrap_room % dp_size` Mismatch (2026-04-06)
+### ~~CONFIRMED Root Cause: `bootstrap_room % dp_size` Mismatch~~ SUPERSEDED (2026-04-06)
 
-**Mechanism (verified by 21 unit tests):**
+> **Note (2026-04-07):** This theory was logically sound and matched the
+> observed `running=4` perfectly (32 × 12.5% = 4). However, it was **not
+> the actual trigger** because InferenceX `models.yaml` sets
+> `--load-balance-method round_robin`, which disables `follow_bootstrap_room`
+> entirely. The actual causes were Bug 1 (bootstrap port race) and Bug 2
+> (SimpleRouter dp_rank=0). See "Conclusion (Revised)" below.
+
+**Mechanism (verified by 21 unit tests — correct logic, wrong trigger):**
 
 1. **Dynamo PrefillRouter** generates random `bootstrap_room` (u64) and selects
    prefill `dp_rank=X` via KV-aware routing independently of bootstrap_room.
@@ -499,13 +506,14 @@ returns immediately via the fast path (line 381-382). This:
 | 4. LoadBalanceMethod enum | FOLLOW_BOOTSTRAP_ROOM confirmed |
 | 5. Sender _register_prefill_dp_rank skip | Confirmed: NOT called when follow_bootstrap_room |
 
-### Decision Matrix (Revised)
+### Decision Matrix (Revised 2026-04-07)
 
 | Scenario | Recommendation |
 |---|---|
-| Production c ≤ 128 | **No change needed** — Dynamo +3~18% vs SGLang |
-| Production c = 256+ EP8+DPA | **Apply fix**: 4-file change (BootstrapInfo.prefill_dp_rank) |
-| | **Fallback**: `FRONTEND_TYPE=sglang` workaround |
+| Production (all concurrencies) | **Apply all 3 fixes**: bootstrap port, dp_rank=u32::MAX, phase barrier |
+| c ≤ 64 | Dynamo +0~3% vs SGLang after fixes |
+| c = 128 | Dynamo **+6.4%** vs SGLang after fixes |
+| c = 256+ EP8+DPA | Not yet tested with all fixes; `FRONTEND_TYPE=sglang` as fallback |
 | HTTP passthrough | **Keep** — eliminates GIL for future high-concurrency scenarios |
 
 ## Conclusion (Revised 2026-04-06)
@@ -552,7 +560,11 @@ AMD's `models.yaml` did not set this flag, triggering the dynamic allocation pat
 
 ### Verified Results (2026-04-06, chi2863/chi2870, DeepSeek-R1-0528 EP8+DPA MoRI)
 
-**Concurrency sweep (ISL=1024, OSL=256, 1P1D):**
+**Concurrency sweep BEFORE dp_rank fix (ISL=1024, OSL=256, 1P1D):**
+
+> Bootstrap port fix applied; SimpleRouter dp_rank=0 bug NOT yet fixed.
+> c=128 shows -28.2% because all prefill goes to rank 0. See "Final Results"
+> below for the fully-fixed numbers.
 
 | c | Dynamo tok/s | SGLang tok/s | Delta | Dynamo TTFT p99 | SGLang TTFT p99 |
 |:---:|:---:|:---:|:---:|:---:|:---:|

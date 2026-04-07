@@ -99,7 +99,7 @@ print(f"wait_receiver: p50={sorted(wait)[len(wait)//2]:.0f}ms mean={sum(wait)/le
 | N/A | N/A | Bootstrap unreachable (port race) |
 | ~2s | ~2s | Transfer fast but running still low → scheduler issue |
 
-## Reference Performance (DeepSeek-R1-0528, EP8+DPA, MI300X, 1P1D)
+## Reference Performance (DeepSeek-R1-0528, EP8+DPA, MI355X, 1P1D)
 
 | c | Dynamo tok/s | SGLang tok/s | Dynamo vs SGLang |
 |:---:|:---:|:---:|:---:|

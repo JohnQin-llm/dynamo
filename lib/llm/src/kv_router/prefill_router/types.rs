@@ -33,6 +33,7 @@ pub(super) enum PrefillOutcome {
     Completed(PrefillResult),
 }
 
+#[derive(Debug)]
 pub(super) enum PrefillResolveDecision {
     Resolved {
         worker_id: u64,

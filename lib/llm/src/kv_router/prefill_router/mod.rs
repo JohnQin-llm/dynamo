@@ -79,6 +79,7 @@ impl
         let (mut req, context) = request.into_parts();
         let request_id = context.id().to_string();
         let engine_ctx = context.context();
+        let _t0 = std::time::Instant::now();
 
         // Save original max_tokens for decode
         let original_max_tokens = req.stop_conditions.max_tokens;
@@ -125,10 +126,16 @@ impl
             ));
         }
 
-        let prefill_result = match self
+        let resolve_decision = self
             .resolve_prefill_worker(&prefill_req, preselected_worker)
-            .await
-        {
+            .await;
+        let _resolve_ms = _t0.elapsed().as_secs_f64() * 1000.0;
+        tracing::warn!(
+            request_id = %request_id,
+            resolve_ms = _resolve_ms,
+            "disagg_timing: resolve_prefill_worker done"
+        );
+        let prefill_result = match resolve_decision {
             PrefillResolveDecision::Resolved {
                 worker_id,
                 dp_rank,
@@ -155,13 +162,21 @@ impl
                 // so prefill and decode routing can proceed in parallel.
                 self.spawn_prefill_task(prefill_context, Some(worker_id));
 
+                tracing::warn!(
+                    request_id = %request_id,
+                    spawn_ms = _t0.elapsed().as_secs_f64() * 1000.0,
+                    "disagg_timing: prefill spawned, sending decode"
+                );
                 Ok(PrefillOutcome::Bootstrap(bootstrap_info))
             }
-            PrefillResolveDecision::Unavailable
+            decision @ (PrefillResolveDecision::Unavailable
             | PrefillResolveDecision::NotActivated
-            | PrefillResolveDecision::NoBootstrapEndpoint => {
-                // Original prefill path: wait for prefill to complete
-                tracing::debug!("Using original prefill path");
+            | PrefillResolveDecision::NoBootstrapEndpoint) => {
+                tracing::warn!(
+                    decision = ?decision,
+                    request_id = %request_id,
+                    "Fallback to serial prefill path — decode delayed until prefill completes"
+                );
 
                 let prefill_context =
                     link_child_context(&engine_ctx, prefill_req, request_id.as_str());
@@ -226,6 +241,11 @@ impl
 
                 // Map the modified request through with preserved context
                 let decode_request = context.map(|_| decode_req);
+                tracing::warn!(
+                    request_id = %request_id,
+                    before_decode_ms = _t0.elapsed().as_secs_f64() * 1000.0,
+                    "disagg_timing: about to call next.generate(decode)"
+                );
                 next.generate(decode_request).await
             }
             Err(PrefillError::NotActivated) => {
