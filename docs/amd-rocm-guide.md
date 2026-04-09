@@ -6,14 +6,14 @@
 
 ```bash
 # Pull the SGLang MoRI container (includes ROCm 7.2 + aiter + MoRI)
-docker pull rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2
+docker pull rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407
 
 # Run standalone DSV3 inference (single node, 8 GPUs)
 docker run --network=host --privileged \
     --device=/dev/kfd --device=/dev/dri --device=/dev/infiniband \
     --group-add video --shm-size 256G --ipc=host \
     -v /path/to/DeepSeek-V3:/models/DeepSeek-V3 \
-    rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2 \
+    rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407 \
     python3 -m sglang.launch_server \
         --model-path /models/DeepSeek-V3 \
         --tp-size 8 --attention-backend aiter \
@@ -35,34 +35,33 @@ docker run --network=host --privileged \
 | Network | Pensando Pollara 400 AI NIC (400Gb/s RoCE v2) |
 | OS | Ubuntu 22.04/24.04 |
 | ROCm | 7.1.1+ |
-| Container | `rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2` |
+| Container | `rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407` |
 
 ### AI NIC (Ionic) Configuration
 
 Each MI355X node has 8 ionic IB devices (`ionic_0` through `ionic_7`). For cross-node RDMA:
 
-**1. Find matching subnets between nodes:**
+**1. Pass all 8 ionic devices to disaggregation:**
+
+Pass ALL 8 ionic devices — the MoRI `SearchBySubnet` fix (in `mori_patches.py`) automatically selects same-subnet NIC pairs between nodes, so manual subnet matching is no longer needed.
+
 ```bash
-# On each node, check ionic GID subnets
-for i in 0 1 2 3 4 5 6 7; do
-    gid=$(cat /sys/class/infiniband/ionic_$i/ports/1/gids/1)
-    subnet=$(echo $gid | cut -d: -f1-4)
-    echo "ionic_$i: $subnet"
-done
+--disaggregation-ib-device ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
 ```
 
-Match ionic devices that share the same subnet between nodes. For example:
-- Node A `ionic_0` subnet `:0148` ↔ Node B `ionic_1` subnet `:0148` ✓
-- Node A `ionic_0` subnet `:014e` ↔ Node B `ionic_0` subnet `:0147` ✗
+> **Note**: The `SearchBySubnet` cross-subnet fix ensures only NICs sharing the same GID subnet prefix are paired for RDMA. You do not need to manually identify which ionic device matches across nodes.
 
-**2. Assign IPv4 addresses on matching interfaces:**
+**2. Assign IPv4 addresses on all ionic interfaces:**
 ```bash
-# Find the network interface for the ionic device
-ls /sys/class/infiniband/ionic_0/device/net/  # e.g., enp233s0
-
-# Assign IP (same /24 subnet on both nodes)
-ip addr add 192.168.48.10/24 dev enp233s0  # Node A
-ip addr add 192.168.48.11/24 dev enp9s0    # Node B
+# Automated: loop over all 8 ionic devices, derive /24 subnet from GID byte
+for i in $(seq 0 7); do
+    DEV=$(ls /sys/class/infiniband/ionic_$i/device/net/ 2>/dev/null | head -1)
+    [ -z "$DEV" ] && continue
+    GID=$(cat /sys/class/infiniband/ionic_$i/ports/1/gids/1 2>/dev/null)
+    SUBNET_BYTE=$(echo "$GID" | awk -F: '{print strtonum("0x"$4)}')
+    ip addr add 192.168.${SUBNET_BYTE}.${NODE_ID}/24 dev "$DEV" 2>/dev/null
+done
+# Set NODE_ID=10 on Node A, NODE_ID=11 on Node B, etc.
 
 # Verify
 ping -c 1 192.168.48.11  # Should respond in <1ms
@@ -83,18 +82,13 @@ done
 
 ### Ionic Driver Fix (Container)
 
-The container's `libionic` may have an ABI mismatch with the host kernel. Fix by mounting the host's driver:
+The container's `libionic` may have an ABI mismatch with the host kernel. Fix by copying the host's library into the container:
 
 ```bash
-docker run ... \
-    -v /usr/lib/x86_64-linux-gnu/libionic.so.1.1.54.0-185:/host-ionic/libionic.so.1.1.54.0-185:ro \
-    -v /usr/lib/x86_64-linux-gnu/libibverbs/libionic-rdmav34.so:/host-ionic/libionic-rdmav34.so:ro \
-    -v /etc/libibverbs.d/ionic.driver:/host-ionic/ionic.driver:ro
-
+# Add to docker run: -v /usr/lib/x86_64-linux-gnu:/host_libs:ro
 # Inside container:
-cp /host-ionic/libionic.so.1.1.54.0-185 /usr/lib/x86_64-linux-gnu/
-ln -sf libionic.so.1.1.54.0-185 /usr/lib/x86_64-linux-gnu/libionic.so.1
-ldconfig
+HOST_LIB=$(ls /host_libs/libionic.so.1.1.* 2>/dev/null | head -1)
+[ -n "$HOST_LIB" ] && cp "$HOST_LIB" /usr/lib/x86_64-linux-gnu/libionic.so.1 && ldconfig
 ```
 
 ---
@@ -105,7 +99,8 @@ ldconfig
 
 | Image | Use Case |
 |-------|----------|
-| `rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2` | SGLang + MoRI (recommended) |
+| `rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407` | SGLang 0.5.10 + MoRI (**recommended**) |
+| `rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2` | SGLang 0.5.9 + MoRI (legacy) |
 | `rocm/vllm:latest` | vLLM on ROCm |
 | `rocm/pytorch:latest` | Base PyTorch + ROCm |
 
@@ -118,7 +113,7 @@ docker run -d --name dynamo-worker \
     --group-add video --shm-size 256G --ipc=host \
     -v /path/to/models:/workspace/models:ro \
     -v /path/to/dynamo:/workspace/dynamo:ro \
-    rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2 \
+    rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407 \
     bash -c "
 export SGLANG_USE_AITER=1 RCCL_MSCCL_ENABLE=0 SGLANG_AITER_MLA_PERSIST=False
 python3 -m sglang.launch_server --model-path /workspace/models/DeepSeek-V3 \
@@ -204,17 +199,17 @@ Three RDMA backends are supported on AMD:
 #### MoRI (recommended)
 
 ```bash
-# PREFILL NODE (Node A, ionic_0)
+# PREFILL NODE (Node A — pass all 8 ionic devices, SearchBySubnet picks the right ones)
 python3 -m dynamo.sglang --model /models/DeepSeek-V3 --tp-size 8 \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend mori \
-    --disaggregation-ib-device ionic_0
+    --disaggregation-ib-device ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
 
-# DECODE NODE (Node B, ionic_1 — must match prefill's ionic subnet)
+# DECODE NODE (Node B — same args, SearchBySubnet auto-selects matching NICs)
 python3 -m dynamo.sglang --model /models/DeepSeek-V3 --tp-size 8 \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend mori \
-    --disaggregation-ib-device ionic_1
+    --disaggregation-ib-device ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
 ```
 
 #### RIXL + DRAM Staging
@@ -239,7 +234,7 @@ bash scripts/patch_mooncake_rocm.sh
 
 Complete steps to run disaggregated serving across 2 MI355X nodes.
 
-**Prerequisites**: Two nodes (e.g. `<prefill-node>`, `<decode-node>`) with matching ionic subnets, model on shared storage.
+**Prerequisites**: Two nodes (e.g. `<prefill-node>`, `<decode-node>`) with ionic NICs and IPv4 configured (see §1), model on shared storage.
 
 **Step 1 — Start containers on both nodes:**
 
@@ -251,20 +246,24 @@ docker run -d --name dynamo-worker \
     --group-add video --shm-size 256G --ipc=host \
     -v /path/to/dynamo:/workspace \
     -v /path/to/models:/models:ro \
-    rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2 \
+    rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407 \
     sleep 86400
 ```
 
-**Step 2 — Find matching ionic devices** (run inside each container):
+**Step 2 — Assign IPv4 addresses on ionic interfaces** (run on each node):
 
 ```bash
-for i in 0 1 2 3 4 5 6 7; do
-    gid=$(cat /sys/class/infiniband/ionic_$i/ports/1/gids/1 2>/dev/null)
-    [ -n "$gid" ] && echo "ionic_$i  $(echo $gid | cut -d: -f1-4)"
+# Set NODE_ID=10 on Node A, NODE_ID=11 on Node B
+for i in $(seq 0 7); do
+    DEV=$(ls /sys/class/infiniband/ionic_$i/device/net/ 2>/dev/null | head -1)
+    [ -z "$DEV" ] && continue
+    GID=$(cat /sys/class/infiniband/ionic_$i/ports/1/gids/1 2>/dev/null)
+    SUBNET_BYTE=$(echo "$GID" | awk -F: '{print strtonum("0x"$4)}')
+    ip addr add 192.168.${SUBNET_BYTE}.${NODE_ID}/24 dev "$DEV" 2>/dev/null
 done
-# Match devices with the same subnet prefix between nodes
-# Example: <prefill-node> ionic_2 (:0148) <-> <decode-node> ionic_0 (:0148)
 ```
+
+> Manual ionic device matching is no longer needed — pass all 8 devices and `SearchBySubnet` (in `mori_patches.py`) auto-selects same-subnet NIC pairs.
 
 **Step 3 — Prefill node** (e.g. `<prefill-node>`): start etcd, NATS, frontend, prefill worker:
 
@@ -274,7 +273,7 @@ docker exec -it dynamo-worker bash
 export SGLANG_AITER_MLA_PERSIST=False
 export RCCL_MSCCL_ENABLE=0
 export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-MY_IP=$(hostname -I | awk '{print $1}')
+MY_IP=$(ip route get 1.1.1.1 | awk '/src/ {print $7}')
 
 # Install etcd + NATS (if not present)
 which etcd  || { wget -q https://github.com/etcd-io/etcd/releases/download/v3.5.21/etcd-v3.5.21-linux-amd64.tar.gz -O /tmp/etcd.tar.gz && mkdir -p /usr/local/bin/etcd-dir && tar -xf /tmp/etcd.tar.gz -C /usr/local/bin/etcd-dir --strip-components=1 && ln -sf /usr/local/bin/etcd-dir/etcd /usr/local/bin/etcd; }
@@ -306,7 +305,7 @@ python3 -m dynamo.sglang \
     --chunked-prefill-size 32768 --mem-fraction-static 0.80 \
     --disaggregation-mode prefill \
     --disaggregation-transfer-backend mori \
-    --disaggregation-ib-device ionic_2  # your matched device
+    --disaggregation-ib-device ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
 ```
 
 **Step 4 — Decode node** (e.g. `<decode-node>`): start decode worker pointing to prefill's etcd/NATS:
@@ -335,7 +334,7 @@ python3 -m dynamo.sglang \
     --mem-fraction-static 0.80 \
     --disaggregation-mode decode \
     --disaggregation-transfer-backend mori \
-    --disaggregation-ib-device ionic_0  # your matched device
+    --disaggregation-ib-device ionic_0,ionic_1,ionic_2,ionic_3,ionic_4,ionic_5,ionic_6,ionic_7
 ```
 
 **Step 5 — Send requests** (from any machine):
@@ -378,7 +377,7 @@ docker exec -it dynamo-worker bash
 export SGLANG_AITER_MLA_PERSIST=False
 export RCCL_MSCCL_ENABLE=0
 export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
-MY_IP=$(hostname -I | awk '{print $1}')
+MY_IP=$(ip route get 1.1.1.1 | awk '/src/ {print $7}')
 
 # etcd + NATS
 etcd --listen-client-urls http://0.0.0.0:2379 \
@@ -652,7 +651,7 @@ spec:
     spec:
       containers:
       - name: worker
-        image: rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2
+        image: rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407
         resources:
           limits:
             amd.com/gpu: 8

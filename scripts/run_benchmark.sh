@@ -38,6 +38,7 @@ NODES=""
 PREFLIGHT_ONLY=false
 SKIP_PREFLIGHT=false
 TAG_PREFIX=""
+BL_DUMP_PREFILL_DISPATCH="${BL_DUMP_PREFILL_DISPATCH:-false}"
 
 # InferenceX config knobs (passed through to infx_config.py)
 MODEL_NAME="DeepSeek-R1-0528"
@@ -226,6 +227,15 @@ _run_framework() {
         local tag="${TAG_PREFIX:+${TAG_PREFIX}_}aligned_${fw}_${TOPO_TAG}_isl${ISL}_osl${OSL}_c${conc}"
         bl_run_bench "$PRIMARY" "$tag" "$conc" "$bench_port" "$ISL" "$OSL"
     done
+
+    if [[ "$BL_DUMP_PREFILL_DISPATCH" == "true" ]]; then
+        echo ""
+        echo "CKGen prefill dispatch summary:"
+        for pn in "${PREFILL_NODES[@]}"; do
+            echo "  [$pn]"
+            bl_dump_ckgen_prefill_dispatch "$pn" || true
+        done
+    fi
 
     bl_cleanup "$BL_CONTAINER" "${ALL_NODES[@]}"
 }

@@ -35,11 +35,15 @@ fi
 BL_PREFILL_FLAGS="${BL_PREFILL_FLAGS:-}"
 BL_DECODE_FLAGS="${BL_DECODE_FLAGS:-}"
 BL_DOCKER_ENV_ARGS="${BL_DOCKER_ENV_ARGS:-}"
+BL_DOCKER_ENV_ARGS_EXTRA="${BL_DOCKER_ENV_ARGS_EXTRA:-}"
 BL_MORI_DISPATCH_PREFILL="${BL_MORI_DISPATCH_PREFILL:-16384}"
 BL_MORI_DISPATCH_DECODE="${BL_MORI_DISPATCH_DECODE:-160}"
 BL_PREFILL_TP="${BL_PREFILL_TP:-8}"
 BL_DECODE_TP="${BL_DECODE_TP:-8}"
 BL_MTP="${BL_MTP:-0}"
+BL_SERVER_ENV_PREFIX="${BL_SERVER_ENV_PREFIX:-}"
+BL_PREFILL_SERVER_ENV_PREFIX="${BL_PREFILL_SERVER_ENV_PREFIX:-$BL_SERVER_ENV_PREFIX}"
+BL_DECODE_SERVER_ENV_PREFIX="${BL_DECODE_SERVER_ENV_PREFIX:-$BL_SERVER_ENV_PREFIX}"
 
 # ── Config loader ──
 
@@ -60,7 +64,7 @@ _bl_docker_run_args() {
 --group-add video --shm-size 256G --ipc=host \
 -v ${BL_WORKSPACE}:/workspace -v ${BL_MODEL_HOST}:/models \
 -e HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
-${BL_DOCKER_ENV_ARGS}"
+${BL_DOCKER_ENV_ARGS} ${BL_DOCKER_ENV_ARGS_EXTRA}"
 }
 
 # ── Helpers ──
@@ -122,7 +126,7 @@ bl_launch_sglang_prefill() {
 export SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$BL_MORI_DISPATCH_PREFILL
 export GLOO_SOCKET_IFNAME=\$(ip route | grep \"^default\" | awk \"{print \\\$5}\" | head -1)
 export NCCL_SOCKET_IFNAME=\$GLOO_SOCKET_IFNAME
-python3 -m sglang.launch_server \
+$BL_PREFILL_SERVER_ENV_PREFIX python3 -m sglang.launch_server \
     --model-path $BL_MODEL --host 0.0.0.0 --port 8000 \
     --trust-remote-code \
     --disaggregation-mode prefill --disaggregation-ib-device $BL_IBDEVICES \
@@ -138,7 +142,7 @@ bl_launch_sglang_decode() {
 export SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK=$BL_MORI_DISPATCH_DECODE
 export GLOO_SOCKET_IFNAME=\$(ip route | grep \"^default\" | awk \"{print \\\$5}\" | head -1)
 export NCCL_SOCKET_IFNAME=\$GLOO_SOCKET_IFNAME
-python3 -m sglang.launch_server \
+$BL_DECODE_SERVER_ENV_PREFIX python3 -m sglang.launch_server \
     --model-path $BL_MODEL --host 0.0.0.0 --port 8000 \
     --trust-remote-code \
     --disaggregation-mode decode --disaggregation-ib-device $BL_IBDEVICES \
@@ -198,7 +202,7 @@ export PYTHONHASHSEED=0
 MY_IP=\$(ip route get 1.1.1.1 | awk \"/src/ {print \\\$7}\")
 export ETCD_ENDPOINTS=http://${etcd_ip}:2379 NATS_SERVER=nats://${etcd_ip}:4222
 ${startup}
-python3 -m dynamo.sglang \
+$BL_PREFILL_SERVER_ENV_PREFIX python3 -m dynamo.sglang \
     --model-path $BL_MODEL --trust-remote-code \
     --disaggregation-mode prefill --disaggregation-transfer-backend mori \
     --disaggregation-ib-device $BL_IBDEVICES --host 0.0.0.0 \
@@ -216,7 +220,7 @@ export GLOO_SOCKET_IFNAME=\$(ip route | grep \"^default\" | awk \"{print \\\$5}\
 export NCCL_SOCKET_IFNAME=\$GLOO_SOCKET_IFNAME
 export PYTHONHASHSEED=0
 export ETCD_ENDPOINTS=http://${etcd_ip}:2379 NATS_SERVER=nats://${etcd_ip}:4222
-python3 -m dynamo.sglang \
+$BL_DECODE_SERVER_ENV_PREFIX python3 -m dynamo.sglang \
     --model-path $BL_MODEL --trust-remote-code \
     --disaggregation-mode decode --disaggregation-transfer-backend mori \
     --disaggregation-ib-device $BL_IBDEVICES --host 0.0.0.0 \
@@ -250,6 +254,12 @@ bl_run_bench() {
         --percentile-metrics ttft,tpot,itl,e2el \
         --result-dir $BL_RESULTS_DIR \
         --result-filename ${tag}" 2>/dev/null
+}
+
+# ── CKGen prefill dispatch summary ──
+bl_dump_ckgen_prefill_dispatch() {
+    local node=$1
+    $BL_SSH "$node" "docker exec $BL_CONTAINER python3 -c \"import re,pathlib; p=pathlib.Path('/tmp/prefill.log'); lines=p.read_text(errors='ignore').splitlines() if p.exists() else []; pat=re.compile(r'ckgen_prefill_dispatch op=(\\\\S+) total=(\\\\d+) aiter=(\\\\d+) triton=(\\\\d+) pytorch=(\\\\d+)'); ms=[pat.search(l) for l in lines]; ms=[m for m in ms if m]; print('dispatch_log_lines',len(ms)); latest={}; [latest.__setitem__(m.group(1), tuple(int(m.group(i)) for i in range(2,6))) for m in ms]; [print(f'{op} total={v[0]} aiter={v[1]} triton={v[2]} pytorch={v[3]}') for op,v in sorted(latest.items())]\"" 2>/dev/null
 }
 
 # ── Sanity test ──

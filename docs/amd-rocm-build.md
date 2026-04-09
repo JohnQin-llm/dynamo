@@ -5,12 +5,12 @@ This guide explains how to build and run Dynamo on AMD GPUs using ROCm and RIXL 
 ## Prerequisites
 
 - AMD Instinct MI200/MI300/MI355X GPU (or compatible)
-- ROCm 6.x installed (`/opt/rocm`)
+- ROCm 7.2 installed (`/opt/rocm`)
 - Docker (for the container workflow) or a bare-metal ROCm environment
 
 ## Option A: Docker Container (Recommended)
 
-The ROCm development container provides a complete build environment.
+The ROCm development container provides a complete build environment. You can either build from the Dockerfile or use the pre-built image `rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407`.
 
 ### Build the Container
 
@@ -20,6 +20,19 @@ docker build -f container/Dockerfile.rocm-dev -t dynamo-rocm-dev .
 ```
 
 ### Run the Container
+
+Using the pre-built image:
+
+```bash
+docker run --rm -it \
+  --device=/dev/kfd --device=/dev/dri \
+  --security-opt seccomp=unconfined \
+  --group-add video \
+  -v /path/to/rocm-dynamo:/workspace \
+  rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407
+```
+
+Or, if you built locally:
 
 ```bash
 docker run --rm -it \
@@ -57,7 +70,7 @@ pip3 install meson pybind11 maturin uv hatchling
 
 ## Step 1: Build UCX with ROCm Support
 
-RIXL requires UCX compiled with ROCm GPU-direct support:
+RIXL requires UCX compiled with ROCm GPU-direct support. The target version is **UCX 1.19.x** (ROCm fork):
 
 ```bash
 git clone https://github.com/ROCm/ucx -b v1.19.x --depth 1
@@ -69,7 +82,7 @@ cd ucx && ./autogen.sh && mkdir build && cd build
 make -j$(nproc) && sudo make install
 ```
 
-The container image already includes this step.
+> **Note**: The `rocm/sgl-dev` container image already includes a compatible UCX 1.19.x build at `/usr/local/ucx`. You only need to build UCX manually for bare-metal setups.
 
 ## Step 2: Build and Install RIXL
 
@@ -127,6 +140,8 @@ cargo build -p dynamo-llm --features block-manager-rocm
 
 ## Step 5: Build Python Bindings
 
+The Python bindings are built as an **abi3 wheel** and support **Python 3.10, 3.11, and 3.12**.
+
 ```bash
 # Critical: set BINDGEN_EXTRA_CLANG_ARGS for stdbool.h resolution
 export BINDGEN_EXTRA_CLANG_ARGS="-I$(find /usr/lib/gcc -name stdbool.h | head -1 | xargs dirname)"
@@ -139,7 +154,7 @@ cd /workspace/dynamo
 pip install -e .
 ```
 
-> **Note**: If using the `rocm/sgl-dev` container, Rust/cargo/maturin are pre-installed.
+> **Note**: If using the `rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407` container, Rust/cargo/maturin are pre-installed.
 > The `BINDGEN_EXTRA_CLANG_ARGS` fix is required because ROCm's bundled clang
 > cannot find system GCC headers (`stdbool.h`) by default.
 

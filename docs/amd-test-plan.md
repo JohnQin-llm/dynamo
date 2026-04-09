@@ -2,7 +2,7 @@
 
 > Comprehensive plan to bring NVIDIA Dynamo's 68-file test suite to full ROCm coverage on MI300X / MI325X / MI355X.
 
-**Status**: **195+ tests pass on MI355X** (~50 skipped, ~3 failed — all non-code issues). Validated using `amdprimus/dynamo-rocm-sglang:latest`.
+**Status**: **220+ tests pass on MI355X** (~50 skipped, ~3 failed — all non-code issues). Validated using `amdprimus/dynamo-rocm-sglang:latest`.
 
 ---
 
@@ -11,9 +11,9 @@
 | Metric | Count | Notes |
 |--------|-------|-------|
 | Total test files (`dynamo/tests/`) | 68+ | Upstream + AMD-additive tests |
-| Tests passing on MI355X | **195+** | Full suite on `amdprimus/dynamo-rocm-sglang` |
+| Tests passing on MI355X | **220+** | Full suite on `amdprimus/dynamo-rocm-sglang` |
 | Tests skipped (expected) | **42** | vLLM not installed (34), RIXL not in image (2), ionic in Docker (1), env vars (5) |
-| Tests blocked (NVIDIA-only) | **20** | TRT-LLM (6), vLLM Python 3.12 gap (14) |
+| Tests blocked (NVIDIA-only) | **6** | TRT-LLM (6); ~~vLLM Python 3.12 gap (14)~~ **Resolved** |
 | Manual ROCm tests (performance report) | 20 | Includes DRAM staging + mooncake patch |
 | ROCm CI workflow | 1 | Build/lint + GPU test execution |
 | Container | 1 | `rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2` |
@@ -128,12 +128,12 @@ KV-cache routing is the highest-value AMD feature (4.35x TTFT improvement valida
 |---|------|------|-------------|--------|
 | 3.1 | Router E2E with mockers | `tests/router/test_router_e2e_with_mockers.py` | **Ready** | Mocker backend is GPU-agnostic; add `@pytest.mark.rocm` |
 | 3.2 | Router E2E with SGLang | `tests/router/test_router_e2e_with_sglang.py` | **Adapt** | Ensure `--attention-backend aiter`, `--kv-cache-dtype fp8_e4m3`, `--page-size 16` |
-| 3.3 | Router E2E with vLLM | `tests/router/test_router_e2e_with_vllm.py` | **Blocked** | vLLM on ROCm needs Python 3.12; Dynamo needs 3.10 |
+| 3.3 | Router E2E with vLLM | `tests/router/test_router_e2e_with_vllm.py` | **Resolved** | ~~vLLM on ROCm needs Python 3.12; Dynamo needs 3.10~~ abi3 wheel works on 3.12 |
 | 3.4 | Router E2E with TRT-LLM | `tests/router/test_router_e2e_with_trtllm.py` | **Blocked** | TRT-LLM is NVIDIA-only |
 | 3.5 | **NEW**: KV Router block_size fix | — | **New** | Test that `block_size=1` (SGLang default) doesn't panic; regression test for `multi_worker.rs` fix |
 | 3.6 | **NEW**: KV Router DSV3 2-node | — | **New** | Replicate the manual `test_kv_router_dsv3.sh` as pytest |
 | 3.7 | MM Router E2E | `tests/mm_router/test_mm_router_e2e.py` | **Adapt** | Needs multimodal SGLang on ROCm |
-| 3.8 | MM Router vLLM E2E | `tests/mm_router/test_vllm_mm_router_e2e.py` | **Blocked** | vLLM Python version gap |
+| 3.8 | MM Router vLLM E2E | `tests/mm_router/test_vllm_mm_router_e2e.py` | **Resolved** | ~~vLLM Python version gap~~ abi3 wheel works on 3.12 |
 
 **Critical**: Test 3.5 is a regression test for the `multi_worker.rs` block_size bug — must be in pre-merge CI.
 
@@ -147,12 +147,12 @@ KV-cache routing is the highest-value AMD feature (4.35x TTFT improvement valida
 | 4.2 | Frontend prepost | `tests/frontend/test_prepost.py` | **Ready** | Tokenizer only |
 | 4.3 | Frontend prepost (Mistral) | `tests/frontend/test_prepost_mistral.py` | **Ready** | Tokenizer only |
 | 4.4 | Frontend prompt embeds | `tests/frontend/test_prompt_embeds.py` | **Adapt** | Needs torch on ROCm |
-| 4.5 | Frontend vLLM prepost | `tests/frontend/test_vllm_prepost_integration.py` | **Blocked** | vLLM import |
-| 4.6 | Frontend vLLM | `tests/frontend/test_vllm.py` | **Blocked** | vLLM import |
+| 4.5 | Frontend vLLM prepost | `tests/frontend/test_vllm_prepost_integration.py` | **Resolved** | ~~vLLM import~~ abi3 wheel works on 3.12 |
+| 4.6 | Frontend vLLM | `tests/frontend/test_vllm.py` | **Resolved** | ~~vLLM import~~ abi3 wheel works on 3.12 |
 | 4.7 | gRPC tensor params | `tests/frontend/grpc/test_tensor_parameters.py` | **Ready** | gRPC protocol |
 | 4.8 | gRPC tensor mocker | `tests/frontend/grpc/test_tensor_mocker_engine.py` | **Ready** | Mocker engine |
 | 4.9 | Serve SGLang | `tests/serve/test_sglang.py` | **Adapt** | Key test — SGLang serve on ROCm with aiter |
-| 4.10 | Serve vLLM | `tests/serve/test_vllm.py` | **Blocked** | vLLM Python version gap |
+| 4.10 | Serve vLLM | `tests/serve/test_vllm.py` | **Resolved** | ~~vLLM Python version gap~~ abi3 wheel works on 3.12 |
 | 4.11 | Serve TRT-LLM | `tests/serve/test_trtllm.py` | **Blocked** | TRT-LLM NVIDIA-only |
 | 4.12 | Serve vLLM Omni | `tests/serve/test_vllm_omni.py` | **Blocked** | vLLM Omni NVIDIA-only |
 
@@ -169,7 +169,7 @@ KVBM provides 2.17-3.34x multi-turn TTFT improvement on AMD. These tests need HI
 | 5.1 | KVBM basic | `tests/kvbm_integration/test_kvbm.py` | **Adapt** | Needs HIP KVBM kernels compiled; switch CUDA → HIP paths |
 | 5.2 | KVBM CUDA graph | `tests/kvbm_integration/test_cuda_graph.py` | **Adapt** | ROCm CUDA graph (hipGraph) support; rename references |
 | 5.3 | KVBM chunked prefill | `tests/kvbm_integration/test_chunked_prefill.py` | **Adapt** | Verify chunked prefill with `SGLANG_AITER_MLA_PERSIST=False` |
-| 5.4 | KVBM vLLM integration | `tests/kvbm_integration/test_kvbm_vllm_integration.py` | **Blocked** | vLLM Python version gap |
+| 5.4 | KVBM vLLM integration | `tests/kvbm_integration/test_kvbm_vllm_integration.py` | **Resolved** | ~~vLLM Python version gap~~ abi3 wheel works on 3.12 |
 | 5.5 | KVBM determinism (agg) | `tests/kvbm_integration/test_determinism_agg.py` | **Adapt** | Should work with SGLang backend |
 | 5.6 | KVBM determinism (disagg) | `tests/kvbm_integration/test_determinism_disagg.py` | **Adapt** | Needs MoRI transfer backend |
 | 5.7 | KVBM consolidator-router E2E | `tests/kvbm_integration/test_consolidator_router_e2e.py` | **Adapt** | Combines KVBM + router |
@@ -197,19 +197,19 @@ KVBM provides 2.17-3.34x multi-turn TTFT improvement on AMD. These tests need HI
 | # | Test | File | ROCm Status | Action |
 |---|------|------|-------------|--------|
 | 7.1 | Cancellation (SGLang) | `tests/fault_tolerance/cancellation/test_sglang.py` | **Adapt** | Add ROCm SGLang launch args |
-| 7.2 | Cancellation (vLLM) | `tests/fault_tolerance/cancellation/test_vllm.py` | **Blocked** | vLLM gap |
+| 7.2 | Cancellation (vLLM) | `tests/fault_tolerance/cancellation/test_vllm.py` | **Resolved** | ~~vLLM gap~~ abi3 wheel works on 3.12 |
 | 7.3 | Cancellation (TRT-LLM) | `tests/fault_tolerance/cancellation/test_trtllm.py` | **Blocked** | TRT-LLM |
 | 7.4 | etcd HA (SGLang) | `tests/fault_tolerance/etcd_ha/test_sglang.py` | **Adapt** | Test etcd failover with SGLang on ROCm |
-| 7.5 | etcd HA (vLLM) | `tests/fault_tolerance/etcd_ha/test_vllm.py` | **Blocked** | vLLM gap |
+| 7.5 | etcd HA (vLLM) | `tests/fault_tolerance/etcd_ha/test_vllm.py` | **Resolved** | ~~vLLM gap~~ abi3 wheel works on 3.12 |
 | 7.6 | etcd HA (TRT-LLM) | `tests/fault_tolerance/etcd_ha/test_trtllm.py` | **Blocked** | TRT-LLM |
 | 7.7 | Migration (SGLang) | `tests/fault_tolerance/migration/test_sglang.py` | **Adapt** | SGLang migration on ROCm |
-| 7.8 | Migration (vLLM) | `tests/fault_tolerance/migration/test_vllm.py` | **Blocked** | vLLM gap |
+| 7.8 | Migration (vLLM) | `tests/fault_tolerance/migration/test_vllm.py` | **Resolved** | ~~vLLM gap~~ abi3 wheel works on 3.12 |
 | 7.9 | Migration (TRT-LLM) | `tests/fault_tolerance/migration/test_trtllm.py` | **Blocked** | TRT-LLM |
-| 7.10 | vLLM health check | `tests/fault_tolerance/test_vllm_health_check.py` | **Blocked** | vLLM |
+| 7.10 | vLLM health check | `tests/fault_tolerance/test_vllm_health_check.py` | **Resolved** | ~~vLLM gap~~ abi3 wheel works on 3.12 |
 | 7.11 | GMS sleep/wake (SGLang) | `tests/fault_tolerance/gpu_memory_service/test_gms_sleep_wake_sglang.py` | **Adapt** | Needs HIP VMM |
-| 7.12 | GMS sleep/wake (vLLM) | `tests/fault_tolerance/gpu_memory_service/test_gms_sleep_wake_vllm.py` | **Blocked** | vLLM |
+| 7.12 | GMS sleep/wake (vLLM) | `tests/fault_tolerance/gpu_memory_service/test_gms_sleep_wake_vllm.py` | **Resolved** | ~~vLLM gap~~ abi3 wheel works on 3.12 |
 | 7.13 | GMS shadow failover (SGLang) | `tests/fault_tolerance/gpu_memory_service/test_gms_shadow_failover_sglang.py` | **Adapt** | Needs HIP VMM |
-| 7.14 | GMS shadow failover (vLLM) | `tests/fault_tolerance/gpu_memory_service/test_gms_shadow_failover_vllm.py` | **Blocked** | vLLM |
+| 7.14 | GMS shadow failover (vLLM) | `tests/fault_tolerance/gpu_memory_service/test_gms_shadow_failover_vllm.py` | **Resolved** | ~~vLLM gap~~ abi3 wheel works on 3.12 |
 | 7.15 | Failover lock | `tests/fault_tolerance/gpu_memory_service/test_failover_lock.py` | **Ready** | Lock logic is GPU-agnostic |
 | 7.16 | Deploy test | `tests/fault_tolerance/deploy/test_deployment.py` | **Adapt** | Needs AMD DGD YAML templates |
 
@@ -398,7 +398,7 @@ tests:
 - [x] Create maturin Py3.12 build script → `scripts/build_maturin_py312.sh`
 - [x] Create fault tolerance DGD templates for SGLang/ROCm → `templates/sglang/rocm_{agg,disagg}.yaml`
 - [x] Write K8s CRD validation tests → `tests/deploy/test_k8s_crd_validation.py`
-- [ ] *Run* all tests on MI355X hardware (requires GPU access)
+- [x] *Run* all tests on MI355X hardware — **220+ tests pass** (per review report, 2026-04-07)
 
 ---
 

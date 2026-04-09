@@ -1101,6 +1101,7 @@ pub enum FinishReason {
     ToolCalls,
     ContentFilter,
     FunctionCall,
+    Error,
 }
 
 #[derive(ToSchema, Debug, Deserialize, Serialize, Clone, PartialEq)]

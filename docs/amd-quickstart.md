@@ -20,8 +20,10 @@
 docker run --network=host --privileged \
     --device=/dev/kfd --device=/dev/dri --device=/dev/infiniband \
     --group-add video --shm-size 256G --ipc=host \
-    -it amdprimus/dynamo-rocm-sglang:latest
+    -it rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407
 ```
+
+> For Dynamo features (disagg with etcd/nats), use `john132/tas:sglang-0.5.10rc0-dynamo-glm5-rocm720-mi35x-20260407`
 
 **Option B: Build from Source**
 
@@ -202,7 +204,7 @@ docker run -d --name bench --network=host --privileged \
     --device=/dev/kfd --device=/dev/dri --device=/dev/infiniband \
     --group-add video --shm-size 256G --ipc=host \
     -v $(pwd):/workspace -v /path/to/models:/models \
-    amdprimus/dynamo-rocm-sglang:latest tail -f /dev/null
+    rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407 tail -f /dev/null
 
 # Fix ionic ABI (from HOST)
 bash scripts/benchmark/setup_network.sh --fix-abi bench
@@ -220,7 +222,7 @@ bash server.sh
 
 ```bash
 # On EACH node: start container + fix ABI (from HOST)
-docker run -d --name bench ... amdprimus/dynamo-rocm-sglang:latest tail -f /dev/null
+docker run -d --name bench ... rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407 tail -f /dev/null
 bash scripts/benchmark/setup_network.sh --fix-abi bench
 
 # Inside container on each node: configure ionic IPv4
@@ -250,7 +252,7 @@ cd InferenceX/benchmarks/multi_node/amd_utils
 
 export SLURM_ACCOUNT=myaccount SLURM_PARTITION=compute TIME_LIMIT=08:00:00
 export MODEL_PATH=/nfsdata MODEL_NAME=deepseek-ai/DeepSeek-R1-0528
-export CONTAINER_IMAGE=amdprimus/dynamo-rocm-sglang:latest
+export CONTAINER_IMAGE=rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407
 export RUNNER_NAME=dsr1-fp8-mi355x
 export FRONTEND_TYPE=dynamo   # optional, default: sglang
 
@@ -286,6 +288,8 @@ export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1200
 | `ibv_modify_qp` timeout | Check ionic subnet matching: `setup_network.sh --match <REMOTE>` |
 | Very slow first inference (~5 min) | Normal: aiter JIT + CUDA graph capture. Send warmup request. |
 | Port 8000 conflict | Use `--http-port 9000` for frontend when co-located with worker |
+| `[Errno 98] address already in use` on port 8888 | `otelcol-contrib` (OpenTelemetry) runs on 8888 on some MI355X nodes. Use `--port 8000` or any free port instead. Check with `ss -tlnp \| grep 8888`. |
+| `transport retry counter exceeded` / `Work Request Flushed` | Ionic IPv4 not configured. Run `setup_network.sh` or the IPv4 assignment loop from InferenceX `env.sh`. Once QP enters error state, must restart server. |
 
 ## Next Steps
 

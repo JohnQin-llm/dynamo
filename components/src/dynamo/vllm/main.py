@@ -646,6 +646,40 @@ async def register_vllm_model(
     runtime_config.data_parallel_start_rank = dp_range[0]
     runtime_config.data_parallel_size = dp_range[1]
 
+    # Set bootstrap endpoint for disaggregated serving (prefill workers).
+    # Without this, the Dynamo frontend PrefillRouter returns NoBootstrapEndpoint
+    # and falls back to serial mode, breaking cross-node KV transfer.
+    logging.info(
+        f"register_vllm_model: model_type={model_type}, "
+        f"disaggregation_mode={config.disaggregation_mode!r}"
+    )
+    if config.disaggregation_mode == DisaggregationMode.PREFILL:
+        bootstrap_host = os.environ.get("VLLM_NIXL_SIDE_CHANNEL_HOST")
+        if not bootstrap_host:
+            from .args import get_host_ip
+
+            try:
+                bootstrap_host = get_host_ip()
+            except RuntimeError:
+                logging.warning(
+                    "Failed to auto-detect host IP for disaggregated endpoint. "
+                    "Set VLLM_NIXL_SIDE_CHANNEL_HOST to the IP reachable by peer nodes."
+                )
+                bootstrap_host = None
+        bootstrap_port = int(os.environ.get("VLLM_NIXL_SIDE_CHANNEL_PORT", "5600"))
+        if bootstrap_host:
+            runtime_config.set_disaggregated_endpoint(bootstrap_host, bootstrap_port)
+            logging.info(
+                f"Publishing disaggregated endpoint to discovery: "
+                f"{bootstrap_host}:{bootstrap_port}"
+            )
+        else:
+            logging.error(
+                "Cannot publish disaggregated endpoint: bootstrap_host is None. "
+                "The frontend PrefillRouter will return NoBootstrapEndpoint and "
+                "fall back to serial mode. Set VLLM_NIXL_SIDE_CHANNEL_HOST explicitly."
+            )
+
     # Configure media decoder for frontend image decoding when enabled
     # This enables frontend to decode images and transfer via NIXL RDMA
     media_decoder = None

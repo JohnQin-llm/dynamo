@@ -244,6 +244,12 @@ def update_engine_config_with_dynamo(
 
     if _uses_nixl_connector(engine_config):
         ensure_side_channel_host()
+    elif dynamo_config.disaggregation_mode == DisaggregationMode.PREFILL:
+        ensure_side_channel_host()
+        logger.info(
+            "Prefill worker: ensured VLLM_NIXL_SIDE_CHANNEL_HOST is set "
+            "for disaggregated endpoint registration (non-NIXL connector)"
+        )
 
     defaults = {
         # vLLM 0.13+ renamed 'task' to 'runner'

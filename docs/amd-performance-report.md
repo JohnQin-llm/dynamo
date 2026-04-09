@@ -1,17 +1,17 @@
 # Dynamo on AMD MI355X — Performance Report
 
-**Date**: March 30, 2026  
-**Hardware**: AMD Instinct MI355X (288GB HBM3e per GPU, 8 GPUs per node)  
-**Network**: Pensando Pollara 400 AI NIC (400Gb/s RoCE v2)  
-**Model**: DeepSeek-V3 (671B MoE, FP8)  
-**Framework**: NVIDIA Dynamo + SGLang on ROCm 7.2  
+**Date**: March 30, 2026
+**Hardware**: AMD Instinct MI355X (288GB HBM3e per GPU, 8 GPUs per node)
+**Network**: Pensando Pollara 400 AI NIC (400Gb/s RoCE v2)
+**Model**: DeepSeek-V3 (671B MoE, FP8)
+**Framework**: NVIDIA Dynamo + SGLang on ROCm 7.2
 **Branch**: `amd-dynamo` (99.4% additive, upstream-rebaseable)
 
 ---
 
 ## Executive Summary
 
-We successfully ported NVIDIA Dynamo to AMD MI355X GPUs and validated all four core features against NVIDIA's published benchmarks. **195+ pytest tests pass** on MI355X (~50 skipped, ~3 failed — all non-code issues), plus **20 integration tests** across 6 nodes, with **8 bugs found and fixed**.
+We successfully ported NVIDIA Dynamo to AMD MI355X GPUs and validated all four core features against NVIDIA's published benchmarks. **220+ pytest tests pass** on MI355X (~50 skipped, ~3 failed — all non-code issues), plus **20 integration tests** across 6 nodes, with **8 bugs found and fixed**.
 
 | Feature | NVIDIA Claim | AMD MI355X Result | Status |
 |---------|-------------|-------------------|--------|
@@ -92,7 +92,7 @@ The disaggregated serving pipeline separates prefill and decode into independent
 
 **Fixes applied**: (1) Match ionic subnets between nodes, (2) Install `libionic1 54.0-185`, (3) Configure QoS/DCQCN per ROCm docs, (4) Use MoRI backend, (5) Per-node IB device selection.
 
-**Cross-Node Qwen-0.5B (mooncake TCP transport)**:
+**Cross-Node Qwen3-0.6B (mooncake TCP transport)**:
 
 | Concurrency | TTFT P50 | req/s | ok rate |
 |-------------|----------|-------|---------|
@@ -232,6 +232,8 @@ The Dynamic Planner auto-scales workers based on SLA targets (TTFT, ITL) using m
 | ~~Mooncake ROCm patch~~ | — | **DONE** (compiled OK, GPU/CPU detection + ionic max_sge) |
 | ~~vLLM Python 3.12 gap~~ | — | **RESOLVED** — abi3 wheel verified on Python 3.12 (175/175 pass on `rocm/vllm:latest`) |
 | ~~vLLM backend integration~~ | — | **DONE** — `dynamo.llm` + vLLM 0.11.2 cross-import verified on Python 3.12 (`rocm/vllm:latest`) |
+
+> All items completed as of 2026-04-07.
 
 ---
 
