@@ -76,6 +76,12 @@ sglang-rocm = [
     "sglang[diffusion]==0.5.9",
 ]
 
+atom-rocm = [
+    "uvloop",
+    # atom is shipped in the rocm/atom docker image (not on PyPI).
+    # For local dev, install from a checkout: `pip install -e ATOM-amd/`.
+]
+
 mocker = [
     "aiconfigurator>=0.7.0",
 ]
@@ -84,6 +90,7 @@ mocker = [
 vllm_tests = "dynamo.vllm.tests.conftest"
 trtllm_tests = "dynamo.trtllm.tests.conftest"
 sglang_tests = "dynamo.sglang.tests.conftest"
+atom_tests = "dynamo.atom.tests.conftest"
 
 [dependency-groups]
 docs = [
@@ -157,7 +164,7 @@ known_first_party = ["dynamo", "deploy"]
 # failure. To mitigate 1) one can install 3rd party lib so that isort is aware of it,
 # 2) hardcode 3rd party lib here, 3) add "# isort: skip_file" to problematic files
 # as the last resort.
-known_third_party = ["vllm", "tensorrt_llm", "sglang", "aiconfigurator"]
+known_third_party = ["vllm", "tensorrt_llm", "sglang", "atom", "aiconfigurator"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
@@ -180,6 +187,7 @@ addopts = [
     "--ignore-glob=docs/*",
     "--ignore-glob=components/src/dynamo/sglang/request_handlers/*",
     "--ignore-glob=components/src/dynamo/sglang/multimodal_utils/*",
+    "--ignore-glob=components/src/dynamo/atom/request_handlers/*",
     "--ignore-glob=components/src/dynamo/vllm/multimodal_utils/*",
     "--ignore-glob=examples/backends/sglang/slurm_jobs/*",
     # FIXME: Get relative/generic blob paths to work here
