@@ -35,6 +35,7 @@ from dynamo.atom._compat import LLMEngine, SamplingParams
 from dynamo.atom.args import Config
 from dynamo.atom.publisher import DynamoAtomPublisher
 from dynamo.atom.request_handlers.handler_base import BaseWorkerHandler
+from dynamo.common.constants import DisaggregationMode
 from dynamo.common.utils.engine_response import normalize_finish_reason
 
 
@@ -99,7 +100,7 @@ def _build_sampling_params(
 
 
 class DecodeWorkerHandler(BaseWorkerHandler):
-    """Aggregated decode handler for the atom LLMEngine."""
+    """Decode handler for the atom LLMEngine (aggregated + disaggregated)."""
 
     def __init__(
         self,
@@ -116,7 +117,8 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             generate_endpoint,
             shutdown_event,
         )
-        logging.info("Atom decode worker handler initialized (aggregated mode)")
+        mode = "disaggregated decode" if self.serving_mode == DisaggregationMode.DECODE else "aggregated"
+        logging.info(f"Atom decode worker handler initialized ({mode} mode)")
 
     def cleanup(self) -> None:
         super().cleanup()
@@ -131,8 +133,9 @@ class DecodeWorkerHandler(BaseWorkerHandler):
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Bridge atom's thread-based streaming into a Dynamo async generator.
 
-        Raises:
-            RuntimeError: If the atom engine rejects the request at preprocess time.
+        Supports both aggregated and disaggregated decode modes. In disagg
+        mode, bootstrap_info from the request tells the engine where to
+        receive KV blocks from the prefill worker.
         """
         loop = asyncio.get_running_loop()
         logging.debug(f"New atom request, Context: {context.id()}")
@@ -140,6 +143,15 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         sampling_params = _build_sampling_params(request, self.skip_tokenizer_init)
         input_param = self._get_input_param(request)
         prompt_or_tokens = input_param.get("input_ids") or input_param.get("prompt")
+
+        # Disaggregated decode: extract bootstrap_info and use decode-only path
+        bootstrap_info = None
+        if self.serving_mode == DisaggregationMode.DECODE:
+            bootstrap_info = request.get("bootstrap_info")
+            if not bootstrap_info:
+                raise RuntimeError(
+                    "bootstrap_info required for disaggregated decode"
+                )
 
         token_queue: asyncio.Queue = asyncio.Queue()
 
@@ -155,21 +167,34 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 },
             )
 
-        def do_preprocess():
-            return self.engine.io_processor.preprocess(
-                prompt_or_tokens, sampling_params, stream_callback=stream_callback
-            )
-
-        # preprocess is sync (tokeniser + Sequence construction); run off-loop
-        # so we don't block other requests' tokenisation.
-        try:
-            seq = await loop.run_in_executor(None, do_preprocess)
-        except Exception as e:
-            logging.error(f"Atom preprocess failed: {e}")
-            raise RuntimeError(f"atom preprocess failed: {e}")
+        if bootstrap_info is not None:
+            # Disaggregated decode: engine receives KV from prefill worker
+            def do_add_decode_only():
+                return self.engine.add_decode_only_request(
+                    prompt_or_tokens,
+                    sampling_params,
+                    bootstrap_info=bootstrap_info,
+                    stream_callback=stream_callback,
+                )
+            try:
+                seq = await loop.run_in_executor(None, do_add_decode_only)
+            except Exception as e:
+                logging.error(f"Atom decode-only request failed: {e}")
+                raise RuntimeError(f"atom decode-only request failed: {e}")
+        else:
+            # Aggregated: normal preprocess + add_request
+            def do_preprocess():
+                return self.engine.io_processor.preprocess(
+                    prompt_or_tokens, sampling_params, stream_callback=stream_callback
+                )
+            try:
+                seq = await loop.run_in_executor(None, do_preprocess)
+            except Exception as e:
+                logging.error(f"Atom preprocess failed: {e}")
+                raise RuntimeError(f"atom preprocess failed: {e}")
+            self.engine.core_mgr.add_request([seq])
 
         prompt_tokens = seq.num_prompt_tokens
-        self.engine.core_mgr.add_request([seq])
 
         request_id_future: asyncio.Future[str] = asyncio.Future()
         request_id_future.set_result(str(seq.id))

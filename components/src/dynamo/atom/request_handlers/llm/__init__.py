@@ -2,5 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .decode_handler import DecodeWorkerHandler
+from .prefill_handler import PrefillWorkerHandler
 
-__all__ = ["DecodeWorkerHandler"]
+__all__ = ["DecodeWorkerHandler", "PrefillWorkerHandler"]

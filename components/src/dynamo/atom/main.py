@@ -8,7 +8,8 @@ import sys
 import uvloop
 
 from dynamo.atom.args import parse_args
-from dynamo.atom.init_llm import init_decode
+from dynamo.atom.init_llm import init_decode, init_prefill
+from dynamo.common.constants import DisaggregationMode
 from dynamo.atom.shutdown import install_graceful_shutdown
 from dynamo.common.config_dump import dump_config
 from dynamo.common.utils.runtime import create_runtime
@@ -41,15 +42,22 @@ async def worker():
         "(discovery unregister + grace period, with chaining)"
     )
 
-    # Day-1 scope is aggregated decode only. Disagg/embedding/multimodal
-    # dispatch branches will be added here when those handlers land.
-    await init_decode(
-        runtime,
-        config,
-        shutdown_event,
-        shutdown_endpoints,
-        run_deferred_handlers,
-    )
+    if config.serving_mode == DisaggregationMode.PREFILL:
+        await init_prefill(
+            runtime,
+            config,
+            shutdown_event,
+            shutdown_endpoints,
+            run_deferred_handlers,
+        )
+    else:
+        await init_decode(
+            runtime,
+            config,
+            shutdown_event,
+            shutdown_endpoints,
+            run_deferred_handlers,
+        )
 
 
 def main():

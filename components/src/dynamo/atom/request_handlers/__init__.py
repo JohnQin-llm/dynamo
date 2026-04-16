@@ -5,10 +5,11 @@
 from .handler_base import BaseGenerativeHandler, BaseWorkerHandler
 
 # LLM handlers
-from .llm import DecodeWorkerHandler
+from .llm import DecodeWorkerHandler, PrefillWorkerHandler
 
 __all__ = [
     "BaseGenerativeHandler",
     "BaseWorkerHandler",
     "DecodeWorkerHandler",
+    "PrefillWorkerHandler",
 ]

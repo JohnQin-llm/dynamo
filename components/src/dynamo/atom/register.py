@@ -61,10 +61,29 @@ async def _get_runtime_config(
     if getattr(engine_args, "method", None) in ("mtp",):
         runtime_config.enable_eagle = True
 
-    # total_kv_blocks is informational for the KV router. Atom exposes
-    # kv_cache_block_size but not a total-blocks counter on the Python side
-    # (it lives in the worker process). Leave unset for day 1 — the router
-    # will fall back to concurrency-based accounting.
+    # total_kv_blocks is informational for the KV router.
+    kv_info = engine.get_kv_cache_info()
+    if kv_info.get("num_blocks"):
+        block_size = kv_info.get("block_size", 16)
+        runtime_config.total_kv_blocks = kv_info["num_blocks"]
+        logging.info(
+            f"Got total KV blocks from engine: {runtime_config.total_kv_blocks} "
+            f"(block_size={block_size})"
+        )
+
+    # For disaggregated prefill workers, advertise the KV transfer bootstrap
+    # endpoint so the PrefillRouter knows where to connect for KV handoff.
+    bootstrap = engine.get_kv_transfer_bootstrap()
+    if bootstrap is not None:
+        is_decode = getattr(engine_args, "disagg_mode", "null") == "decode"
+        if not is_decode:
+            runtime_config.set_disaggregated_endpoint(
+                bootstrap["host"], bootstrap["port"]
+            )
+            logging.info(
+                f"Publishing disaggregated endpoint: "
+                f"{bootstrap['host']}:{bootstrap['port']}"
+            )
 
     return runtime_config
 

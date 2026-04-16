@@ -13,6 +13,7 @@ the same seams.
 
 import asyncio
 import logging
+import random
 from abc import ABC, abstractmethod
 from contextlib import asynccontextmanager
 from typing import (
@@ -75,9 +76,7 @@ class BaseWorkerHandler(BaseGenerativeHandler[RequestT, ResponseT]):
     """Abstract base for Atom LLM worker handlers.
 
     Adds an atom.LLMEngine, tokenizer-aware InputParamManager, and a
-    cancellation monitor. Disaggregation bootstrap helpers are intentionally
-    omitted — re-introduce them alongside a prefill handler when atom grows
-    a KV transfer backend.
+    cancellation monitor, and disaggregation bootstrap helpers.
     """
 
     def __init__(
@@ -153,11 +152,23 @@ class BaseWorkerHandler(BaseGenerativeHandler[RequestT, ResponseT]):
         request_input = self.input_param_manager.get_input_param(
             request, use_tokenizer=not self.skip_tokenizer_init
         )
-        # Atom's io_processor.preprocess accepts either a string prompt or a
-        # list[int] of token IDs via the same positional argument.
         return {
             "prompt" if isinstance(request_input, str) else "input_ids": request_input
         }
+
+    @staticmethod
+    def _generate_bootstrap_room() -> int:
+        """Generate a unique bootstrap room ID for disaggregated serving."""
+        return random.randint(0, 2**63 - 1)
+
+    def _get_bootstrap_info(self) -> tuple[str, int]:
+        """Extract bootstrap host and port from atom engine's KV transfer manager."""
+        info = self.engine.get_kv_transfer_bootstrap()
+        if info is None:
+            raise RuntimeError(
+                "KV transfer bootstrap not available — engine not in disagg mode"
+            )
+        return info["host"], info["port"]
 
     async def _handle_cancellation(
         self, request_id_future: asyncio.Future, context: Context

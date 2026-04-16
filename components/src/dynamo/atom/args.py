@@ -66,7 +66,13 @@ class Config:
     ) -> None:
         self.engine_args = engine_args
         self.dynamo_args = dynamo_args
-        self.serving_mode = DisaggregationMode.AGGREGATED
+        disagg = getattr(engine_args, "disagg_mode", "null")
+        if disagg == "prefill":
+            self.serving_mode = DisaggregationMode.PREFILL
+        elif disagg == "decode":
+            self.serving_mode = DisaggregationMode.DECODE
+        else:
+            self.serving_mode = DisaggregationMode.AGGREGATED
 
 
 @register_encoder(Config)
