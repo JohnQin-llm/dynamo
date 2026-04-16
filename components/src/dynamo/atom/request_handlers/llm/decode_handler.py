@@ -205,12 +205,13 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 if context.is_stopped():
                     break
                 try:
-                    chunk = await asyncio.wait_for(token_queue.get(), timeout=30.0)
+                    chunk = await asyncio.wait_for(token_queue.get(), timeout=300.0)
                 except asyncio.TimeoutError:
-                    # No tokens in 30s — the engine is likely stuck or the
-                    # request was silently dropped. Emit a cancelled final.
+                    # No tokens in 300s — the engine is likely stuck or the
+                    # request was silently dropped. First request may take
+                    # >60s due to aiter JIT kernel compilation.
                     logging.warning(
-                        "Atom request %s timed out waiting for tokens", seq.id
+                        "Atom request %s timed out waiting for tokens (300s)", seq.id
                     )
                     yield {
                         "token_ids": [],
