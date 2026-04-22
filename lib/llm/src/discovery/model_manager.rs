@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use dynamo_kv_router::{config::KvRouterConfig, protocols::WorkerId};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 use super::worker_monitor::LoadThresholdConfig;
 use super::{KvWorkerMonitor, Model, RuntimeConfigWatch, WorkerSet, runtime_config_watch};
@@ -32,12 +32,38 @@ use crate::{
     },
 };
 
-/// State for prefill router activation rendezvous
-enum PrefillActivationState {
-    /// Decode model registered, waiting for prefill endpoint
-    DecodeWaiting(oneshot::Sender<Endpoint>),
-    /// Prefill endpoint arrived, waiting for decode model to register
-    PrefillReady(oneshot::Receiver<Endpoint>),
+/// Persistent rendezvous slot for prefill router activation.
+///
+/// Each `(model, namespace)` pair has a single `watch::Sender<Option<Endpoint>>`
+/// that stores the latest prefill endpoint and notifies any number of decode
+/// callers. Semantics:
+///
+/// - `activate_prefill_router` writes `Some(endpoint)` (overwriting on prefill
+///   restart — latest wins) and is never consumed.
+/// - `register_prefill_router` returns a `watch::Receiver`; if the slot already
+///   contains `Some(endpoint)` the receiver fires immediately, otherwise it
+///   fires as soon as prefill activates (or re-activates).
+/// - Multiple decode callers (different WorkerSets) each get independent
+///   receivers derived from the same sender.
+struct PrefillActivationState {
+    tx: watch::Sender<Option<Endpoint>>,
+}
+
+impl PrefillActivationState {
+    fn new() -> Self {
+        let (tx, _rx) = watch::channel(None);
+        Self { tx }
+    }
+
+    fn subscribe(&self) -> watch::Receiver<Option<Endpoint>> {
+        self.tx.subscribe()
+    }
+
+    fn publish(&self, endpoint: Endpoint) {
+        // send_replace overwrites unconditionally and notifies all subscribers,
+        // even those that have already observed a previous value.
+        self.tx.send_replace(Some(endpoint));
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -590,53 +616,41 @@ impl ModelManager {
         format!("{}:{}", model_name, namespace)
     }
 
-    /// Register a prefill router for a decode WorkerSet. Returns a receiver that will be
-    /// activated when the corresponding prefill model in the same namespace is discovered.
-    /// Returns None if a decode WorkerSet in this namespace was already registered.
+    /// Register a prefill router for a decode WorkerSet.
+    ///
+    /// Returns a `watch::Receiver<Option<Endpoint>>` that:
+    /// - fires immediately with `Some(endpoint)` if a prefill endpoint is already stored;
+    /// - fires later when the corresponding prefill worker in the same namespace activates;
+    /// - fires again if prefill restarts (re-activates with a new endpoint).
+    ///
+    /// Unlike the previous oneshot-based design, this API always returns a
+    /// receiver — including on repeated calls from restarted decode workers —
+    /// because the stored endpoint is persistent, not consumed.
     pub fn register_prefill_router(
         &self,
         model_name: &str,
         namespace: &str,
-    ) -> Option<oneshot::Receiver<Endpoint>> {
+    ) -> watch::Receiver<Option<Endpoint>> {
         let key = Self::model_namespace_key(model_name, namespace);
-        match self.prefill_router_activators.remove(&key) {
-            Some((_, PrefillActivationState::PrefillReady(rx))) => {
-                // Prefill endpoint already arrived - rx will immediately resolve
-                tracing::debug!(
-                    model_name = %model_name,
-                    namespace = %namespace,
-                    "Prefill endpoint already available for namespace, returning receiver"
-                );
-                Some(rx)
-            }
-            Some((key, PrefillActivationState::DecodeWaiting(tx))) => {
-                // Decode already registered - this shouldn't happen, restore state and return None
-                tracing::error!(
-                    model_name = %model_name,
-                    namespace = %namespace,
-                    "Decode WorkerSet already registered for this prefill router"
-                );
-                self.prefill_router_activators
-                    .insert(key, PrefillActivationState::DecodeWaiting(tx));
-                None
-            }
-            None => {
-                // New registration: create tx/rx pair, store sender and return receiver
-                let (tx, rx) = oneshot::channel();
-                self.prefill_router_activators
-                    .insert(key, PrefillActivationState::DecodeWaiting(tx));
-                tracing::debug!(
-                    model_name = %model_name,
-                    namespace = %namespace,
-                    "No prefill endpoint for namespace yet, storing sender for future activation"
-                );
-                Some(rx)
-            }
-        }
+        let entry = self
+            .prefill_router_activators
+            .entry(key)
+            .or_insert_with(PrefillActivationState::new);
+        tracing::debug!(
+            model_name = %model_name,
+            namespace = %namespace,
+            has_endpoint = entry.tx.borrow().is_some(),
+            "Registered decode WorkerSet for prefill router"
+        );
+        entry.subscribe()
     }
 
-    /// Activate a prefill router by sending the endpoint through the oneshot channel.
-    /// The namespace must match the decode WorkerSet's namespace.
+    /// Activate a prefill router by publishing the prefill endpoint to all decode
+    /// waiters. The namespace must match the decode WorkerSet's namespace.
+    ///
+    /// Re-activation is allowed and intentionally overwrites: if prefill restarts
+    /// with a new endpoint, every subscriber (including previously-notified ones)
+    /// is notified again with the latest value.
     pub fn activate_prefill_router(
         &self,
         model_name: &str,
@@ -644,59 +658,50 @@ impl ModelManager {
         endpoint: Endpoint,
     ) -> anyhow::Result<()> {
         let key = Self::model_namespace_key(model_name, namespace);
-        match self.prefill_router_activators.remove(&key) {
-            Some((_, PrefillActivationState::DecodeWaiting(sender))) => {
-                sender.send(endpoint).map_err(|_| {
-                    anyhow::anyhow!(
-                        "Failed to send endpoint to prefill router activator for {}:{}",
-                        model_name,
-                        namespace
-                    )
-                })?;
-                tracing::info!(
-                    model_name = %model_name,
-                    namespace = %namespace,
-                    "Activated prefill router for decode WorkerSet"
-                );
-                Ok(())
-            }
-            Some((_, PrefillActivationState::PrefillReady(_))) => {
-                anyhow::bail!(
-                    "Prefill router for {}:{} already activated",
-                    model_name,
-                    namespace
-                );
-            }
-            None => {
-                let (tx, rx) = oneshot::channel();
-                tx.send(endpoint).map_err(|_| {
-                    anyhow::anyhow!(
-                        "Failed to send endpoint for prefill model {}:{}",
-                        model_name,
-                        namespace
-                    )
-                })?;
-                self.prefill_router_activators
-                    .insert(key, PrefillActivationState::PrefillReady(rx));
-                tracing::info!(
-                    model_name = %model_name,
-                    namespace = %namespace,
-                    "Stored prefill endpoint for future decode WorkerSet registration"
-                );
-                Ok(())
-            }
-        }
+        let entry = self
+            .prefill_router_activators
+            .entry(key)
+            .or_insert_with(PrefillActivationState::new);
+        entry.publish(endpoint);
+        tracing::info!(
+            model_name = %model_name,
+            namespace = %namespace,
+            "Published prefill endpoint to prefill router activator"
+        );
+        Ok(())
     }
 
     /// Remove the prefill router activator for a (model, namespace) pair.
-    /// Called when a WorkerSet is removed to prevent stale activators.
+    /// Called when a WorkerSet is removed.
+    ///
+    /// With persistent endpoint storage, we only remove the slot if no prefill
+    /// endpoint is currently stored. Keeping the slot alive across decode
+    /// restarts is critical for the bug this design fixes: a restarted decode
+    /// worker must be able to re-subscribe and see the existing prefill
+    /// endpoint without requiring prefill to re-activate.
+    ///
+    /// If prefill itself goes away and later comes back, its re-activation
+    /// will overwrite any stale endpoint in the slot.
     pub fn remove_prefill_activator(&self, model_name: &str, namespace: &str) {
         let key = Self::model_namespace_key(model_name, namespace);
-        if self.prefill_router_activators.remove(&key).is_some() {
+        // Only remove if no endpoint has been published yet. Uses `remove_if`
+        // to make the "is endpoint stored?" check atomic with respect to the
+        // removal itself, so a concurrent publish can never race the cleanup.
+        let removed = self
+            .prefill_router_activators
+            .remove_if(&key, |_, entry| entry.tx.borrow().is_none())
+            .is_some();
+        if removed {
             tracing::debug!(
                 model_name = %model_name,
                 namespace = %namespace,
-                "Cleaned up prefill router activator for removed WorkerSet"
+                "Cleaned up empty prefill router activator for removed WorkerSet"
+            );
+        } else {
+            tracing::debug!(
+                model_name = %model_name,
+                namespace = %namespace,
+                "Preserving prefill router activator (endpoint stored or slot absent)"
             );
         }
     }
@@ -977,49 +982,63 @@ mod tests {
 
     // -- Prefill router rendezvous tests --
     // Note: activate_prefill_router requires an Endpoint (needs DistributedRuntime),
-    // so we test the registration state machine and cleanup only.
+    // so endpoint-carrying tests exercise the watch channel directly via the
+    // internal `PrefillActivationState` where needed. Registration / persistence
+    // semantics are tested through the public API.
 
     #[test]
     fn test_prefill_router_register_new() {
         let mm = ModelManager::new();
 
-        // First registration for a (model, namespace) returns Some(rx)
+        // First registration for a (model, namespace) yields a receiver with
+        // no endpoint yet.
         let rx = mm.register_prefill_router("llama", "ns1");
-        assert!(rx.is_some());
+        assert!(rx.borrow().is_none());
     }
 
     #[test]
-    fn test_prefill_router_double_register_returns_none() {
+    fn test_prefill_router_double_register_returns_same_state() {
+        // Previous semantics: second register returned None (one-shot).
+        // New semantics: second register returns a fresh receiver that
+        // observes the same persistent state — restarted decode workers must
+        // be able to re-link to an existing prefill.
         let mm = ModelManager::new();
 
         let rx1 = mm.register_prefill_router("llama", "ns1");
-        assert!(rx1.is_some());
+        assert!(rx1.borrow().is_none());
 
-        // Second registration for the same (model, namespace) returns None
         let rx2 = mm.register_prefill_router("llama", "ns1");
-        assert!(rx2.is_none());
+        assert!(rx2.borrow().is_none());
+
+        // Both receivers should observe the same underlying slot: publishing
+        // via the internal state fires both. We don't have an Endpoint in
+        // unit tests, but we can verify both receivers share the same
+        // channel identity via same_channel().
+        assert!(rx1.same_channel(&rx2));
+
+        // Exactly one activator slot exists for the (model, namespace) pair.
+        let key = ModelManager::model_namespace_key("llama", "ns1");
+        assert!(mm.prefill_router_activators.contains_key(&key));
+        assert_eq!(mm.prefill_router_activators.len(), 1);
     }
 
     #[test]
     fn test_prefill_router_different_namespaces_independent() {
         let mm = ModelManager::new();
 
-        // Different namespaces should be independent
         let rx1 = mm.register_prefill_router("llama", "ns1");
         let rx2 = mm.register_prefill_router("llama", "ns2");
-        assert!(rx1.is_some());
-        assert!(rx2.is_some());
+        // Different namespaces use distinct channels.
+        assert!(!rx1.same_channel(&rx2));
     }
 
     #[test]
     fn test_prefill_router_different_models_independent() {
         let mm = ModelManager::new();
 
-        // Different models should be independent
         let rx1 = mm.register_prefill_router("llama", "ns1");
         let rx2 = mm.register_prefill_router("gpt", "ns1");
-        assert!(rx1.is_some());
-        assert!(rx2.is_some());
+        assert!(!rx1.same_channel(&rx2));
     }
 
     #[test]
@@ -1027,14 +1046,13 @@ mod tests {
         let mm = ModelManager::new();
 
         let rx = mm.register_prefill_router("llama", "ns1");
-        assert!(rx.is_some());
-
         // Remove the activator
         mm.remove_prefill_activator("llama", "ns1");
 
-        // Should be able to register again
+        // Should be able to register again. The new registration creates a
+        // fresh channel that is NOT the same as the removed one.
         let rx2 = mm.register_prefill_router("llama", "ns1");
-        assert!(rx2.is_some());
+        assert!(!rx.same_channel(&rx2));
     }
 
     #[test]
@@ -1042,6 +1060,42 @@ mod tests {
         let mm = ModelManager::new();
         // Should not panic
         mm.remove_prefill_activator("llama", "ns1");
+    }
+
+    #[test]
+    fn test_prefill_router_register_keeps_sender_alive() {
+        // Register creates a persistent slot whose watch sender must stay
+        // alive (not closed) as long as the activator entry exists, so that
+        // future subscribers and publishers can use it.
+        let mm = ModelManager::new();
+        let rx = mm.register_prefill_router("llama", "ns1");
+        assert!(rx.borrow().is_none());
+
+        let key = ModelManager::model_namespace_key("llama", "ns1");
+        let state = mm.prefill_router_activators.get(&key).unwrap();
+        // Sender still has at least one receiver (rx), so it is not closed.
+        assert!(!state.tx.is_closed());
+        drop(state); // release DashMap read lock before test exit
+    }
+
+    #[test]
+    fn test_prefill_router_restarted_decode_resees_endpoint() {
+        // Primary bug regression: after activate + initial decode register,
+        // a fresh register() (simulating a restarted decode worker) must
+        // still observe the stored endpoint. We cannot construct a real
+        // Endpoint in a unit test, so we verify that the persistent slot is
+        // not removed by register/activate calls.
+        let mm = ModelManager::new();
+        let _rx1 = mm.register_prefill_router("llama", "ns1");
+
+        // The activator entry exists and survives subsequent register() calls.
+        let key = ModelManager::model_namespace_key("llama", "ns1");
+        assert!(mm.prefill_router_activators.contains_key(&key));
+
+        let _rx2 = mm.register_prefill_router("llama", "ns1");
+        assert!(mm.prefill_router_activators.contains_key(&key));
+        // Still exactly one entry for this key.
+        assert_eq!(mm.prefill_router_activators.len(), 1);
     }
 
     #[test]

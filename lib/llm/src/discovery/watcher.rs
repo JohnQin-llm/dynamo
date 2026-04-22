@@ -480,26 +480,27 @@ impl ModelWatcher {
             // Create prefill chooser once if we're building pipelines
             // Both chat and completions will share the same prefill chooser instance
             let model_name = card.name().to_string();
-            let prefill_chooser = self
-                .manager
-                .register_prefill_router(&model_name, &namespace)
-                .map(|rx| {
-                    // Create prefill-specific config with track_active_blocks disabled
-                    let mut prefill_config = self.router_config.kv_router_config.clone();
-                    prefill_config.router_track_active_blocks = false;
+            let prefill_chooser = {
+                let rx = self
+                    .manager
+                    .register_prefill_router(&model_name, &namespace);
 
-                    PrefillRouter::new(
-                        rx,
-                        self.manager.clone(),
-                        self.router_config.router_mode,
-                        card.kv_cache_block_size,
-                        Some(prefill_config),
-                        self.router_config.enforce_disagg,
-                        model_name.clone(),
-                        namespace.clone(),
-                        card.runtime_config.enable_eagle,
-                    )
-                });
+                // Create prefill-specific config with track_active_blocks disabled
+                let mut prefill_config = self.router_config.kv_router_config.clone();
+                prefill_config.router_track_active_blocks = false;
+
+                Some(PrefillRouter::new(
+                    rx,
+                    self.manager.clone(),
+                    self.router_config.router_mode,
+                    card.kv_cache_block_size,
+                    Some(prefill_config),
+                    self.router_config.enforce_disagg,
+                    model_name.clone(),
+                    namespace.clone(),
+                    card.runtime_config.enable_eagle,
+                ))
+            };
 
             // Create a new worker monitor for this WorkerSet. Each WorkerSet gets its own
             // monitor (1-to-1) since each monitor is scoped to this WorkerSet's Client/namespace.
@@ -734,16 +735,20 @@ impl ModelWatcher {
             // Note: activate_prefill_router is keyed by deployment namespace (not ws_key)
             // because it coordinates between decode and prefill WorkerSets that share
             // the same deployment namespace but have different ws_keys ("ns" vs "ns:prefill").
-            let Ok(()) = self
+            //
+            // Re-activation is now supported: if a prefill worker restarts, the new
+            // endpoint overwrites the stored one and all decode subscribers are notified.
+            if let Err(e) = self
                 .manager
                 .activate_prefill_router(card.name(), &namespace, endpoint)
-            else {
+            {
                 tracing::warn!(
                     model_name = card.name(),
-                    "Failed to activate prefill router - prefill model may already be activated"
+                    error = %e,
+                    "Failed to activate prefill router"
                 );
                 return Ok(());
-            };
+            }
 
             tracing::info!(
                 model_name = card.name(),

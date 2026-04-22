@@ -772,9 +772,13 @@ pub unsafe extern "C" fn create_routers(
                 let mut prefill_config = kv_router_config;
                 prefill_config.router_track_active_blocks = false;
 
-                // Create immediately-resolved channel to activate router
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let _ = tx.send(prefill_endpoint);
+                // Create an already-populated watch channel so PrefillRouter::new
+                // activates immediately. The sender is dropped after creating the
+                // receiver: PrefillRouter only needs the initial Some(endpoint)
+                // via `borrow_and_update` on its fast path, so a dropped sender
+                // is fine here (no re-activation is expected in this path).
+                let (tx, rx) = tokio::sync::watch::channel(Some(prefill_endpoint));
+                drop(tx);
 
                 PrefillRouter::new(
                     rx,

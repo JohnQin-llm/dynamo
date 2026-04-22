@@ -134,6 +134,9 @@ impl AnthropicStreamConverter {
                     dynamo_async_openai::types::FinishReason::FunctionCall => {
                         AnthropicStopReason::ToolUse
                     }
+                    dynamo_async_openai::types::FinishReason::Error => {
+                        AnthropicStopReason::EndTurn
+                    }
                 });
             }
 
@@ -470,6 +473,9 @@ impl AnthropicStreamConverter {
                     }
                     dynamo_async_openai::types::FinishReason::FunctionCall => {
                         AnthropicStopReason::ToolUse
+                    }
+                    dynamo_async_openai::types::FinishReason::Error => {
+                        AnthropicStopReason::EndTurn
                     }
                 });
             }

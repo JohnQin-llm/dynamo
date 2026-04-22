@@ -487,6 +487,7 @@ pub fn chat_completion_to_anthropic_response(
             dynamo_async_openai::types::FinishReason::ToolCalls => AnthropicStopReason::ToolUse,
             dynamo_async_openai::types::FinishReason::ContentFilter => AnthropicStopReason::EndTurn,
             dynamo_async_openai::types::FinishReason::FunctionCall => AnthropicStopReason::ToolUse,
+            dynamo_async_openai::types::FinishReason::Error => AnthropicStopReason::EndTurn,
         });
 
         // Extract tool calls

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 use dynamo_kv_router::config::KvRouterConfig;
 use dynamo_runtime::{
@@ -45,7 +45,7 @@ impl PrefillRouter {
 
     #[expect(clippy::too_many_arguments)]
     pub fn new(
-        activation_rx: oneshot::Receiver<Endpoint>,
+        activation_rx: watch::Receiver<Option<Endpoint>>,
         model_manager: Arc<ModelManager>,
         router_mode: RouterMode,
         kv_cache_block_size: u32,
@@ -70,28 +70,60 @@ impl PrefillRouter {
             is_eagle,
         });
 
-        // Spawn background task to wait for activation
+        // Spawn background task to wait for the first published endpoint on the
+        // persistent watch channel. If an endpoint is already stored when we
+        // subscribe (e.g. decode restarted after prefill was registered), the
+        // current value will be Some(...) and we activate immediately without
+        // waiting for `changed()`.
         let router_clone = router.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                result = activation_rx => {
-                    let Ok(endpoint) = result else {
-                        tracing::debug!("Prefill router activation channel closed without receiving endpoint");
-                        return;
-                    };
-
-                    if let Err(e) = router_clone.activate(
-                        endpoint,
-                        model_manager,
-                        kv_cache_block_size,
-                        kv_router_config,
-                    ).await {
-                        tracing::error!(error = %e, "Failed to activate prefill router");
+            let endpoint = {
+                let mut rx = activation_rx;
+                // Fast path: endpoint already present.
+                if let Some(ep) = rx.borrow_and_update().clone() {
+                    Some(ep)
+                } else {
+                    // Slow path: wait for publisher. Re-activation (prefill
+                    // restart) is rare; first successful Some(...) wins here.
+                    loop {
+                        tokio::select! {
+                            res = rx.changed() => {
+                                if res.is_err() {
+                                    // Sender dropped; bail out.
+                                    break None;
+                                }
+                                if let Some(ep) = rx.borrow_and_update().clone() {
+                                    break Some(ep);
+                                }
+                                // Still None (shouldn't normally happen, but tolerate).
+                                continue;
+                            }
+                            _ = cancel_token.cancelled() => {
+                                tracing::debug!("Prefill router activation cancelled");
+                                break None;
+                            }
+                        }
                     }
                 }
-                _ = cancel_token.cancelled() => {
-                    tracing::debug!("Prefill router activation cancelled");
-                }
+            };
+
+            let Some(endpoint) = endpoint else {
+                tracing::debug!(
+                    "Prefill router activation channel closed without receiving endpoint"
+                );
+                return;
+            };
+
+            if let Err(e) = router_clone
+                .activate(
+                    endpoint,
+                    model_manager,
+                    kv_cache_block_size,
+                    kv_router_config,
+                )
+                .await
+            {
+                tracing::error!(error = %e, "Failed to activate prefill router");
             }
         });
 
