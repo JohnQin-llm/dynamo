@@ -101,8 +101,13 @@ DecodeWorkerHandler.generate():
   async for chunk in token_queue: yield
 ```
 
-Disagg is blocked on aiter-amd sync: `gated_rmsnorm_fp8_group_quant` missing
-from the local aiter fork. Once unblocked, e2e disagg can be validated.
+**Status: validated end-to-end** on MI355X + Pensando AINIC (ATOM branch
+`feat/disagg-kv-transfer` at `9ce2eff` or later). The ZMQ bootstrap uses
+PUSH/PULL keyed by `bootstrap_room` (see `ATOM-amd/atom/model_engine/kv_bootstrap.py`);
+the Dynamo PrefillRouter activator uses a persistent `watch::Sender` so
+decode-worker restarts re-link cleanly (Dynamo `amd-dynamo` commit `0c0a87bc4`
+or later). See `dynamo/docs/atom-quickstart.md` for a working two-node
+launch example.
 
 ## Metrics
 
@@ -158,7 +163,16 @@ atom/
       prefill_handler.py   # PrefillWorkerHandler (disagg prefill)
   tests/
     conftest.py            # Skip atom tests if atom not installed
+    test_atom_unit.py      # Unit tests: finish reason, sampling params, serving mode
 ```
+
+## See Also
+
+- **End-user quickstart (single-node agg + two-node disagg):**
+  `dynamo/docs/atom-quickstart.md`
+- **ATOM engine disagg design (ZMQ protocol, scheduler fast path, AINIC tuning):**
+  `ATOM-amd/docs/disaggregated_serving_guide.md`
+- **Container:** `dynamo/container/Dockerfile.rocm-atom-disagg`
 
 ## Common Pitfalls
 

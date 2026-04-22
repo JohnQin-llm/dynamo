@@ -99,8 +99,9 @@ HOST_LIB=$(ls /host_libs/libionic.so.1.1.* 2>/dev/null | head -1)
 
 | Image | Use Case |
 |-------|----------|
-| `rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407` | SGLang 0.5.10 + MoRI (**recommended**) |
+| `rocm/sgl-dev:v0.5.10rc0-rocm720-mi35x-20260407` | SGLang 0.5.10 + MoRI (**recommended for SGLang**) |
 | `rocm/sgl-dev:sglang-0.5.9-rocm720-mi35x-mori-0227-2` | SGLang 0.5.9 + MoRI (legacy) |
+| `amdprimus/dynamo-rocm-atom-disagg:latest` | **ATOM + Dynamo** with MoRI disagg, AINIC-tuned (see [atom-quickstart](./atom-quickstart.md)) |
 | `rocm/vllm:latest` | vLLM on ROCm |
 | `rocm/pytorch:latest` | Base PyTorch + ROCm |
 

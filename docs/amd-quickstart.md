@@ -2,6 +2,17 @@
 
 > Get Dynamo running on AMD Instinct GPUs (MI300X / MI325X / MI355X) in minutes.
 
+## Backend selection
+
+| Backend | Agg | Disagg transport | When to use |
+|---|---|---|---|
+| **`dynamo.sglang`** | ✅ | NIXL / Mooncake / MoRI | Full feature coverage (multimodal, diffusion, DLLM, HiCache, etc.) |
+| **`dynamo.vllm`** | ✅ | NIXL | vLLM-native workflows |
+| **`dynamo.atom`** | ✅ | MoRI IOEngine RDMA (AINIC-native) | Lowest-overhead LLM serving on MI355X; see [atom-quickstart](./atom-quickstart.md) |
+
+The rest of this doc focuses on the `dynamo.sglang` backend. For `dynamo.atom`
+see the dedicated [atom-quickstart.md](./atom-quickstart.md).
+
 ## Requirements
 
 | Component | Requirement |
