@@ -1,0 +1,228 @@
+# Dynamo ROCm + Atom — full source build for disaggregated serving on MI355X
+#
+# All components cloned from git branches — no local COPY, fully reproducible.
+# Includes: aiter, FlyDSL, ATOM (with disagg + MTP), MoRI (EP + IO), Dynamo,
+#           RIXL, UCX-ROCm, etcd, NATS, ionic ABI fix
+#
+# Build (~20 min):
+#   docker build -f container/Dockerfile.rocm-atom-disagg \
+#       -t amdprimus/dynamo-rocm-atom-disagg:latest .
+#
+# Build with custom branches:
+#   docker build -f container/Dockerfile.rocm-atom-disagg \
+#       --build-arg ATOM_BRANCH=feat/disagg-kv-transfer \
+#       --build-arg AITER_BRANCH=main \
+#       --build-arg DYNAMO_BRANCH=amd-dynamo \
+#       -t amdprimus/dynamo-rocm-atom-disagg:latest .
+#
+# Run:
+#   docker run --network=host --privileged \
+#       --device=/dev/kfd --device=/dev/dri --device=/dev/infiniband \
+#       --group-add video --shm-size 256G --ipc=host \
+#       -e MORI_SHMEM_HEAP_SIZE=32G \
+#       amdprimus/dynamo-rocm-atom-disagg:latest bash
+
+FROM rocm/pytorch:rocm7.1.1_ubuntu24.04_py3.12_pytorch_release_2.9.1
+
+LABEL maintainer="AMD Dynamo Team" \
+      description="Dynamo + Atom disagg (FP4+EP+MTP) on AMD ROCm MI355X" \
+      version="2.1"
+
+# ─── Git branch/repo configuration ──────────────────────────────────────────
+ARG ATOM_REPO=https://github.com/JohnQinAMD/ATOM-amd.git
+ARG ATOM_BRANCH=feat/disagg-kv-transfer
+
+ARG AITER_REPO=https://github.com/ROCm/aiter.git
+ARG AITER_BRANCH=main
+
+ARG MORI_REPO=https://github.com/ROCm/mori.git
+ARG MORI_BRANCH=main
+
+ARG DYNAMO_REPO=https://github.com/JohnQinAMD/dynamo.git
+ARG DYNAMO_BRANCH=amd-dynamo
+
+ARG RIXL_REPO=https://github.com/ai-dynamo/RIXL.git
+ARG RIXL_BRANCH=main
+
+ARG UCX_REPO=https://github.com/ROCm/ucx.git
+ARG UCX_BRANCH=v1.19.x
+
+ARG ETCD_VERSION=v3.5.21
+ARG NATS_VERSION=v2.10.28
+
+# ─── Target architecture ────────────────────────────────────────────────────
+ENV PYTORCH_ROCM_ARCH=gfx950
+ENV GPU_ARCHS=gfx950
+
+WORKDIR /opt
+ENTRYPOINT []
+CMD ["bash"]
+
+# ─── Stage 1: System deps ───────────────────────────────────────────────────
+RUN apt-get update -qq && \
+    apt-get install -y -qq --no-install-recommends \
+        cmake build-essential pkg-config git wget \
+        autoconf automake libtool iproute2 \
+        libclang-dev protobuf-compiler \
+        libnuma-dev libibverbs-dev librdmacm-dev libpci-dev ninja-build && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir \
+        uvloop prometheus_client msgpack pybind11 zmq xxhash \
+        fastapi uvicorn aiohttp psutil protobuf datasets openpyxl \
+        tqdm einops pandas packaging meson maturin \
+        transformers==5.2.0
+
+# ─── Stage 2: FlyDSL from AMD nightly ───────────────────────────────────────
+RUN pip install --no-cache-dir \
+    --extra-index-url https://rocm.frameworks-nightlies.amd.com/whl/gfx942-gfx950/flydsl/ \
+    "flydsl==0.1.1" 2>&1 | tail -5
+
+# ─── Stage 3: aiter (attention/inference kernels) ───────────────────────────
+RUN git clone --depth 1 -b ${AITER_BRANCH} ${AITER_REPO} /opt/aiter && \
+    cd /opt/aiter && \
+    pip install --no-cache-dir --no-deps -e . --no-build-isolation 2>&1 | tail -10
+
+# ─── Stage 4: ATOM (inference engine + disagg + MTP) ────────────────────────
+RUN git clone --depth 1 -b ${ATOM_BRANCH} ${ATOM_REPO} /opt/ATOM-amd && \
+    cd /opt/ATOM-amd && \
+    pip install --no-cache-dir -e . --no-build-isolation 2>&1 | tail -5
+
+# ─── Stage 5: MoRI (EP dispatch/combine + IO RDMA for KV transfer) ─────────
+RUN git clone --depth 1 -b ${MORI_BRANCH} ${MORI_REPO} /opt/mori && \
+    cd /opt/mori && mkdir -p build && cd build && \
+    cmake .. -DCMAKE_BUILD_TYPE=Release \
+        -DBUILD_PYBINDS=ON -DBUILD_APPLICATION=ON -DBUILD_IO=ON -DBUILD_SHMEM=ON \
+        -DBUILD_EXAMPLES=OFF -DBUILD_TESTS=OFF \
+        -DCMAKE_PREFIX_PATH=/opt/rocm \
+        -DPython3_EXECUTABLE=/usr/bin/python3 && \
+    make -j$(nproc) && \
+    cp src/pybind/libmori_pybinds.so /opt/mori/python/mori/ && \
+    cp src/application/libmori_application.so /opt/mori/python/mori/ && \
+    cp src/io/libmori_io.so /opt/mori/python/mori/ && \
+    cd /opt/mori && \
+    BUILD_EXAMPLES=OFF BUILD_TESTS=OFF \
+    pip install --no-cache-dir -e . --no-build-isolation 2>&1 | tail -3 && \
+    rm -rf /opt/mori/build
+
+# ─── Stage 6: UCX with ROCm support ─────────────────────────────────────────
+RUN git clone --depth 1 -b ${UCX_BRANCH} ${UCX_REPO} /tmp/ucx && \
+    cd /tmp/ucx && ./autogen.sh && mkdir -p build && cd build && \
+    ../configure --enable-shared --disable-static --disable-doxygen-doc \
+        --enable-optimizations --enable-devel-headers \
+        --with-rocm=/opt/rocm --with-verbs --with-dm --enable-mt \
+        --prefix=/usr/local/ucx --quiet && \
+    make -j$(nproc) --quiet && make install --quiet && \
+    rm -rf /tmp/ucx
+
+# ─── Stage 7: RIXL (AMD nixl port) ──────────────────────────────────────────
+RUN git clone --depth 1 -b ${RIXL_BRANCH} ${RIXL_REPO} /tmp/rixl && \
+    cd /tmp/rixl && mkdir -p /tmp/rixl-build && cd /tmp/rixl-build && \
+    PKG_CONFIG_PATH=/usr/local/ucx/lib/pkgconfig \
+    meson setup /tmp/rixl --prefix=/opt/rocm/rixl \
+        -Ducx_path=/usr/local/ucx \
+        -Drocm_path=/opt/rocm \
+        -Duse_rocm=true \
+        -Ddisable_gds_backend=true \
+        -Ddisable_mooncake_backend=true && \
+    ninja -C /tmp/rixl-build -j$(nproc) && \
+    ninja -C /tmp/rixl-build install && \
+    rm -rf /tmp/rixl /tmp/rixl-build
+
+# nixl -> rixl Python shim (Dynamo imports nixl, RIXL provides rixl)
+RUN SITE=$(python3 -c "import site; print(site.getsitepackages()[0])") && \
+    mkdir -p $SITE/nixl && \
+    echo "from rixl import *" > $SITE/nixl/__init__.py && \
+    echo "from rixl._api import *" >> $SITE/nixl/_api.py && \
+    echo "from rixl._bindings import *" >> $SITE/nixl/_bindings.py
+
+ENV LD_LIBRARY_PATH="/opt/rocm/rixl/lib/x86_64-linux-gnu:/usr/local/ucx/lib:${LD_LIBRARY_PATH}"
+ENV PYTHONPATH="/opt/rocm/rixl/lib/python3/dist-packages:${PYTHONPATH}"
+ENV NIXL_PREFIX=/opt/rocm/rixl
+
+# ─── Stage 8: Rust + Dynamo (runtime + frontend + kv-indexer) ────────────────
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    sh -s -- -y --default-toolchain stable -q
+ENV PATH="/root/.cargo/bin:${PATH}"
+
+RUN git clone --depth 1 -b ${DYNAMO_BRANCH} ${DYNAMO_REPO} /opt/dynamo && \
+    cd /opt/dynamo && \
+    export LIBCLANG_PATH=/opt/rocm/lib/llvm/lib && \
+    export BINDGEN_EXTRA_CLANG_ARGS="-I$(find /usr/lib/gcc -name stdbool.h | head -1 | xargs dirname)" && \
+    cd lib/bindings/python && \
+    NIXL_PREFIX=/opt/rocm/rixl maturin build --release \
+        --features "kv-indexer,kv-indexer-runtime" \
+        --out /tmp/dist && \
+    pip install /tmp/dist/ai_dynamo_runtime*.whl --force-reinstall && \
+    rm -rf /tmp/dist && \
+    cd /opt/dynamo && pip install -e . && \
+    rm -rf /opt/dynamo/target  # Clean Rust build artifacts (~3 GB)
+
+# The maturin wheel bundles libnixl / libserdes / libstream into
+# ai_dynamo_runtime.libs/ with hashed filenames. dynamo/_core.abi3.so has
+# RPATH=$ORIGIN/../ai_dynamo_runtime.libs (so libnixl itself resolves), but
+# libnixl's RUNPATH still points at /opt/rocm/rixl/lib/x86_64-linux-gnu from
+# its build-time configuration — and RUNPATH does NOT propagate to transitive
+# deps. Without this ldconfig entry, libserdes-<hash>.so is unresolvable on
+# first import. Publish the bundled dir to the dynamic loader cache so
+# transitive loads succeed regardless of LD_LIBRARY_PATH.
+RUN BUNDLED_LIBS=$(python3 -c "import site, os; p = os.path.join(site.getsitepackages()[0], 'ai_dynamo_runtime.libs'); assert os.path.isdir(p), p; print(p)") && \
+    echo "$BUNDLED_LIBS" > /etc/ld.so.conf.d/ai-dynamo-runtime.conf && \
+    ldconfig && \
+    ldconfig -p | grep -q "libserdes-" && echo "ai-dynamo-runtime libs resolvable"
+
+# ─── Stage 9: etcd + NATS ───────────────────────────────────────────────────
+RUN wget -q https://github.com/etcd-io/etcd/releases/download/${ETCD_VERSION}/etcd-${ETCD_VERSION}-linux-amd64.tar.gz -O /tmp/etcd.tar.gz && \
+    mkdir -p /usr/local/bin/etcd-dir && \
+    tar -xf /tmp/etcd.tar.gz -C /usr/local/bin/etcd-dir --strip-components=1 && \
+    ln -sf /usr/local/bin/etcd-dir/etcd /usr/local/bin/etcd && \
+    ln -sf /usr/local/bin/etcd-dir/etcdctl /usr/local/bin/etcdctl && \
+    rm /tmp/etcd.tar.gz
+
+RUN wget -q https://github.com/nats-io/nats-server/releases/download/${NATS_VERSION}/nats-server-${NATS_VERSION}-amd64.deb -O /tmp/nats.deb && \
+    dpkg -i /tmp/nats.deb && rm /tmp/nats.deb
+
+# ─── Stage 10: Ionic ABI auto-fix script ────────────────────────────────────
+RUN printf '#!/bin/bash\n\
+HOST_LIB=$(find /usr/lib/x86_64-linux-gnu -name "libionic.so.1.1.*" 2>/dev/null | sort -V | tail -1)\n\
+CONTAINER_LIB=$(readlink -f /usr/lib/x86_64-linux-gnu/libionic.so.1 2>/dev/null)\n\
+if [ -n "$HOST_LIB" ] && [ "$HOST_LIB" != "$CONTAINER_LIB" ]; then\n\
+    ln -sf "$(basename $HOST_LIB)" /usr/lib/x86_64-linux-gnu/libionic.so.1\n\
+    ldconfig\n\
+    echo "[ionic-abi] Fixed: $(basename $HOST_LIB)"\n\
+fi\n' > /usr/local/bin/fix-ionic-abi.sh && chmod +x /usr/local/bin/fix-ionic-abi.sh
+
+# ─── Stage 11: KVBM HIP kernels (gfx950 — MI355X) ──────────────────────────
+RUN if [ -d /opt/dynamo/lib/kvbm-kernels/hip ]; then \
+        cd /opt/dynamo/lib/kvbm-kernels/hip && \
+        /opt/rocm/bin/hipcc -c -std=c++17 -O3 -fPIC \
+            --offload-arch=gfx950 \
+            tensor_kernels.hip -o /tmp/tensor_kernels.o && \
+        /opt/rocm/bin/hipcc -shared -o /usr/local/lib/libkvbm_kernels_hip.so \
+            /tmp/tensor_kernels.o -lamdhip64 && \
+        ldconfig && rm -f /tmp/tensor_kernels.o && \
+        echo "KVBM HIP kernels: OK (gfx950)"; \
+    else \
+        echo "KVBM HIP kernels: skipped (source not found)"; \
+    fi
+
+# ─── Environment ─────────────────────────────────────────────────────────────
+ENV AITER_LOG_LEVEL=WARNING
+ENV RCCL_MSCCL_ENABLE=0
+ENV MORI_SHMEM_HEAP_SIZE=32G
+
+WORKDIR /opt/dynamo
+
+# ─── Verify all components ───────────────────────────────────────────────────
+RUN python3 -c "from dynamo.llm import ModelType; print('dynamo.llm OK')" && \
+    python3 -c "import atom; print(f'ATOM {getattr(atom, \"__version__\", \"?\")} OK')" && \
+    python3 -c "import mori; print('MoRI OK')" && \
+    python3 -c "import aiter; print('aiter OK')" && \
+    python3 -c "from nixl._api import nixl_agent; print('nixl/rixl OK')" && \
+    python3 -c "from dynamo.frontend import main; print('dynamo.frontend OK')" && \
+    etcd --version | head -1 && \
+    nats-server --version && \
+    echo "All components verified."
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python3 -c "from dynamo.llm import ModelType; print('ok')" || exit 1

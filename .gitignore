@@ -125,7 +125,12 @@ worklogs/
 
 # Benchmarks
 benchmarks/results
+benchmarks/inferencex/results
 profiling_results*
+results/
+
+# Build artifacts (maturin wheels, cargo dist)
+dist/
 
 # Direnv
 .envrc
@@ -140,3 +145,7 @@ package-lock.json
 # macOS
 .DS_Store
 **/.DS_Store
+
+# AMD test artifacts (shouldn't be committed)
+.k8s-kubeconfig.yaml
+*.whl

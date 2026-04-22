@@ -39,6 +39,13 @@ dynamo:
   efa_version: 1.47.0
 
 vllm:
+  rocm:
+    # AMD ROCm: rocm/pytorch base; users build vllm-rocm from source or
+    # install via amdprimus/dynamo-rocm-vllm image. See container/Dockerfile.rocm-vllm.
+    base_image: rocm/pytorch
+    runtime_image: rocm/pytorch
+    base_image_tag: latest
+    runtime_image_tag: latest
   cuda12.9:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: nvcr.io/nvidia/cuda
@@ -75,6 +82,13 @@ vllm:
   modelexpress_ref: "76fc5d7f06c37121ee8789a29fac6f9b08c4743a"  # v0.3.0
 
 sglang:
+  rocm:
+    # AMD ROCm: rocm/pytorch base; pre-built AMD SGLang fork comes from
+    # amdprimus/dynamo-rocm-sglang. See container/Dockerfile.rocm-sglang.
+    base_image: rocm/pytorch
+    runtime_image: rocm/pytorch
+    base_image_tag: latest
+    runtime_image_tag: latest
   cuda12.9:
     base_image: nvcr.io/nvidia/cuda-dl-base
     runtime_image: lmsysorg/sglang

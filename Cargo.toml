@@ -33,6 +33,11 @@ license = "Apache-2.0"
 homepage = "https://github.com/ai-dynamo/dynamo"
 repository = "https://github.com/ai-dynamo/dynamo.git"
 keywords = ["llm", "genai", "inference", "nvidia", "distributed"]
+# AMD ROCm support: AMD-port crates declare a `rocm` feature that swaps
+# cudarc / CUDA for HIP + RIXL when enabled. To build for AMD:
+#   cargo build --features rocm --workspace
+# Optional RIXL override at the bottom of this file swaps nixl-sys for the
+# ROCm port when `NIXL_PREFIX=/opt/rocm/rixl` is set.
 
 [workspace.dependencies]
 # Local crates
@@ -157,3 +162,15 @@ lto = "thin"
 inherits = "release"
 debug = true
 strip = false
+
+# ============================================================================
+# AMD ROCm / RIXL build override
+# ============================================================================
+# Uncomment the [patch.crates-io] block below to build against RIXL (the
+# ROCm port of NIXL) instead of upstream nixl-sys. Requires the RIXL source
+# checkout at ../RIXL alongside this repo. Also set at build time:
+#   export NIXL_PREFIX=/opt/rocm/rixl
+# Enable the rocm feature on the crates that opt in (see PR 2+):
+#   cargo build --features rocm --workspace
+# [patch.crates-io]
+# nixl-sys = { path = "../RIXL/src/bindings/rust" }

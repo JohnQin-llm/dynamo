@@ -71,6 +71,32 @@ mocker = [
     "aiconfigurator>=0.7.0",
 ]
 
+# AMD ROCm extras: vendor-specific variants of vllm / sglang plus the RIXL
+# replacement for nixl. These do NOT pull in CUDA-only packages. Install with:
+#   pip install -e ".[vllm-rocm]"   # or sglang-rocm, atom-rocm
+vllm-rocm = [
+    "uvloop",
+    # vllm-rocm wheel comes from ROCm's vendor index; pin to the same version
+    # the CUDA extras track when upstream bumps vllm.
+    "vllm==0.19.1",
+    "blake3>=1.0.0,<2.0.0",
+    "soundfile>=0.13.1",
+    "librosa>=0.10.0",
+]
+
+sglang-rocm = [
+    "uvloop",
+    "sglang[diffusion]==0.5.10.post1",
+    # nixl[cu12] is CUDA-only; ROCm users install RIXL separately (see
+    # docs/amd-rocm-build.md — PR 8).
+]
+
+atom-rocm = [
+    "uvloop",
+    "prometheus_client",
+    "msgpack",
+]
+
 [project.entry-points.pytest11]
 vllm_tests = "dynamo.vllm.tests.conftest"
 trtllm_tests = "dynamo.trtllm.tests.conftest"
