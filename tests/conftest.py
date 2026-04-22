@@ -497,6 +497,30 @@ def pytest_collection_modifyitems(config, items):
                 if _item_has_marker(item, marker_name):
                     item.add_marker(skip)
 
+    # Auto-skip ROCm-only tests on NVIDIA systems and vice versa.
+    # A test marks itself with @pytest.mark.rocm / @pytest.mark.h100; the
+    # platform auto-detection below picks the right skip reason.
+    def _is_rocm_environment() -> bool:
+        return os.path.exists("/opt/rocm") or shutil.which("rocm-smi") is not None
+
+    def _is_nvidia_environment() -> bool:
+        return shutil.which("nvidia-smi") is not None
+
+    is_rocm = _is_rocm_environment()
+    is_nvidia = _is_nvidia_environment()
+    if is_nvidia and not is_rocm:
+        skip_rocm = pytest.mark.skip(reason="ROCm-only test on NVIDIA system")
+        for item in items:
+            if _item_has_marker(item, "rocm") and not _item_has_marker(item, "h100"):
+                item.add_marker(skip_rocm)
+    if is_rocm and not is_nvidia:
+        skip_nvidia = pytest.mark.skip(reason="NVIDIA-only test on ROCm system")
+        for item in items:
+            if _item_has_marker(item, "h100"):
+                item.add_marker(skip_nvidia)
+            if _item_has_marker(item, "trtllm"):
+                item.add_marker(pytest.mark.skip(reason="TRT-LLM is NVIDIA-only"))
+
     # Deselect tests based on --max-vram-gib:
     #   - Tests whose profiled VRAM exceeds the limit are removed
     #   - Tests WITHOUT a VRAM marker are also removed (unknown VRAM = unsafe)
