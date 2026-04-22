@@ -26,6 +26,11 @@ static-kernels = []
 # Tests are gated with #[cfg(all(test, feature = "testing-cuda", not(stub_kernels)))]
 testing-cuda = []
 
+# Enable HIP/ROCm kernels compiled via hipcc from `hip/tensor_kernels.hip`.
+# `build.rs` detects the feature and switches the compiler pipeline. When
+# unset, the CUDA path runs exactly as upstream — zero behavior change.
+rocm = []
+
 # Enable operational_copy, universal_from_block, block_from_universal kernels.
 # These kernels perform data layout permutation and are only needed for
 # non-standard transfer paths. The default vectorized_copy kernel handles

@@ -5,4 +5,10 @@
 
 pub mod cuda;
 
+#[cfg(feature = "rocm")]
+pub mod hip;
+
 pub use cuda::{CudaMemPool, CudaMemPoolBuilder};
+
+#[cfg(feature = "rocm")]
+pub use hip::{HipMemPool, HipMemPoolBuilder};
