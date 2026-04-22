@@ -59,7 +59,6 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         """Yield bootstrap_info, run prefill, engine sends KV internally."""
         bootstrap_room = self._generate_bootstrap_room()
 
-        # First yield: bootstrap_info for the PrefillRouter
         yield {
             "token_ids": [],
             "text": None,
@@ -71,7 +70,6 @@ class PrefillWorkerHandler(BaseWorkerHandler):
             },
         }
 
-        # Build request params
         input_param = self._get_input_param(request)
         prompt_or_tokens = input_param.get("input_ids") or input_param.get("prompt")
 
@@ -88,37 +86,51 @@ class PrefillWorkerHandler(BaseWorkerHandler):
         def on_prefill_done(request_output):
             loop.call_soon_threadsafe(done_event.set)
 
-        # Submit prefill-only request to engine. The engine core will:
-        # 1. Run prefill
-        # 2. Send KV blocks via MoRI RDMA to decode worker
-        # 3. Deallocate blocks
-        # 4. Fire callback with leave_reason="prefill_done"
+        req_bootstrap = request.get("bootstrap_info")
+        if req_bootstrap is None and "request" in request:
+            req_bootstrap = request["request"].get("bootstrap_info")
+        if isinstance(req_bootstrap, dict):
+            decode_host = req_bootstrap.get("bootstrap_host", "")
+            decode_port = req_bootstrap.get("bootstrap_port", 0)
+            # Use the router-provided room if available
+            bootstrap_room = req_bootstrap.get("bootstrap_room", bootstrap_room)
+        else:
+            decode_host = ""
+            decode_port = 0
+            logging.warning(
+                f"No bootstrap_info in request (keys={list(request.keys())}). "
+                f"PrefillRouter may not have resolved decode endpoint."
+            )
+
         bootstrap_info = {
-            "decode_host": "0.0.0.0",  # decode connects to us via bootstrap_room
-            "decode_port": self.bootstrap_port,
+            "decode_host": decode_host,
+            "decode_port": decode_port,
             "bootstrap_room": bootstrap_room,
         }
+        logging.debug(
+            f"Prefill will send KV to decode at {decode_host}:{decode_port}, "
+            f"room={bootstrap_room}"
+        )
 
-        def do_add():
-            self.engine.add_prefill_only_request(
-                prompt_or_tokens,
-                sampling_params,
-                bootstrap_info=bootstrap_info,
-                stream_callback=on_prefill_done,
-            )
+        async def _run_prefill():
+            try:
+                def do_add():
+                    self.engine.add_prefill_only_request(
+                        prompt_or_tokens,
+                        sampling_params,
+                        bootstrap_info=bootstrap_info,
+                        stream_callback=on_prefill_done,
+                    )
+                await loop.run_in_executor(None, do_add)
+                await asyncio.wait_for(done_event.wait(), timeout=300)
+                logging.info(
+                    f"Prefill completed for context {context.id()}, room={bootstrap_room}"
+                )
+            except asyncio.TimeoutError:
+                logging.error(
+                    f"Prefill timed out for context {context.id()}, room={bootstrap_room}"
+                )
+            except Exception as e:
+                logging.error(f"Prefill failed for context {context.id()}: {e}")
 
-        await loop.run_in_executor(None, do_add)
-
-        # Wait for prefill + KV transfer to complete
-        try:
-            await asyncio.wait_for(done_event.wait(), timeout=300)
-        except asyncio.TimeoutError:
-            logging.error(
-                f"Prefill timed out for context {context.id()}, room={bootstrap_room}"
-            )
-
-        # Final yield: signal completion to the router
-        yield {
-            "token_ids": [],
-            "finish_reason": "prefill_done",
-        }
+        await _run_prefill()

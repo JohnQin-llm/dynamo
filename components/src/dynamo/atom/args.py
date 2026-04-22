@@ -12,7 +12,7 @@ shorter.
 The result is a `Config` wrapping:
     - engine_args: atom.model_engine.arg_utils.EngineArgs
     - dynamo_args: DynamoConfig (runtime + Atom wrapper config)
-    - serving_mode: always AGGREGATED for day-1
+    - serving_mode: AGGREGATED, PREFILL, or DECODE (from --disagg-mode)
 
 Atom-native flag names (`--model`, `-tp`, `--kv_cache_dtype`, `--block-size`)
 are preserved to stay compatible with existing InferenceX atom benchmark
@@ -56,9 +56,8 @@ class Config:
     The `engine_args` field holds a fully-populated atom EngineArgs dataclass
     (from `EngineArgs.from_cli_args`). Call `engine_args.create_engine()` to
     materialise the LLMEngine. The `dynamo_args` field holds the Dynamo-side
-    config. `serving_mode` is always AGGREGATED on day 1; it exists so
-    downstream code can follow the same dispatch pattern as dynamo.sglang
-    when disagg lands.
+    config. `serving_mode` reflects `engine_args.disagg_mode`: AGGREGATED
+    ("null"), PREFILL ("prefill"), or DECODE ("decode").
     """
 
     def __init__(
@@ -142,7 +141,13 @@ async def parse_args(args: list[str]) -> Config:
     namespace = dynamo_config.namespace
     endpoint = dynamo_config.endpoint
     if endpoint is None:
-        endpoint = f"dyn://{namespace}.backend.generate"
+        # Prefill workers use a separate component ("prefill") so the
+        # PrefillRouter's PushRouter only routes to prefill instances,
+        # not decode. Same pattern as dynamo.sglang.
+        if getattr(engine_args, "disagg_mode", "null") == "prefill":
+            endpoint = f"dyn://{namespace}.prefill.generate"
+        else:
+            endpoint = f"dyn://{namespace}.backend.generate"
 
     parsed_namespace, parsed_component_name, parsed_endpoint_name = parse_endpoint(
         endpoint

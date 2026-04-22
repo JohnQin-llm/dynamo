@@ -16,9 +16,9 @@ from . import __version__
 class DynamoAtomArgGroup(ArgGroup):
     """Atom-specific Dynamo wrapper configuration (not native Atom engine args).
 
-    Day-1 scope is aggregated-only LLM serving. Disagg, multimodal, embedding
-    and diffusion worker flags are intentionally omitted — add them back here
-    when the corresponding handlers land.
+    Disaggregated mode is controlled by atom-native --disagg-mode (passed to
+    EngineArgs directly). Multimodal, embedding, and diffusion flags are
+    intentionally omitted — add them here when corresponding handlers land.
     """
 
     name = "dynamo-atom"

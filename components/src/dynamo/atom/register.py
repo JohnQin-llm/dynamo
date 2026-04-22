@@ -4,13 +4,11 @@
 """
 Model registration for the Dynamo Atom backend.
 
-Agg-only for day 1: we advertise a single LLM endpoint to the Dynamo
-discovery service with ModelInput.Tokens (the Dynamo frontend tokenises)
-and ModelType.Chat | ModelType.Completions (unless overridden by
---dyn-endpoint-types).
-
-Disaggregated endpoint advertisement (set_disaggregated_endpoint) is
-deliberately omitted. Add it back when atom grows a prefill/decode split.
+Advertises a single LLM endpoint to the Dynamo discovery service with
+ModelInput.Tokens (the Dynamo frontend tokenises) and ModelType.Chat |
+ModelType.Completions (unless overridden by --dyn-endpoint-types).
+Prefill workers additionally publish their KV bootstrap endpoint via
+set_disaggregated_endpoint().
 """
 
 import asyncio
@@ -58,7 +56,7 @@ async def _get_runtime_config(
     # Speculative decoding (MTP). Atom's EngineArgs.method == "mtp" sets up
     # the speculative config via SpeculativeConfig. We signal eagle-like
     # behaviour to the router so concurrency budgets reflect draft tokens.
-    if getattr(engine_args, "method", None) in ("mtp",):
+    if getattr(engine_args, "method", None) == "mtp":
         runtime_config.enable_eagle = True
 
     # total_kv_blocks is informational for the KV router.
@@ -71,17 +69,22 @@ async def _get_runtime_config(
             f"(block_size={block_size})"
         )
 
-    # For disaggregated prefill workers, advertise the KV transfer bootstrap
-    # endpoint so the PrefillRouter knows where to connect for KV handoff.
+    # Disaggregated serving: the PREFILL worker publishes its KV bootstrap
+    # server endpoint via set_disaggregated_endpoint(). The Rust PrefillRouter
+    # reads this from the prefill worker (resolve_prefill_worker →
+    # get_disaggregated_endpoint) and includes it in bootstrap_info that
+    # is forwarded to the decode worker. The decode worker then connects
+    # to the prefill's bootstrap server to receive KV via RDMA.
+    # (Same pattern as SGLang: prefill publishes NIXL agent address.)
     bootstrap = engine.get_kv_transfer_bootstrap()
     if bootstrap is not None:
-        is_decode = getattr(engine_args, "disagg_mode", "null") == "decode"
-        if not is_decode:
+        is_prefill = getattr(engine_args, "disagg_mode", "null") == "prefill"
+        if is_prefill:
             runtime_config.set_disaggregated_endpoint(
                 bootstrap["host"], bootstrap["port"]
             )
             logging.info(
-                f"Publishing disaggregated endpoint: "
+                f"Publishing disaggregated endpoint (prefill KV bootstrap): "
                 f"{bootstrap['host']}:{bootstrap['port']}"
             )
 

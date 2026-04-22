@@ -90,25 +90,14 @@ class BaseWorkerHandler(BaseGenerativeHandler[RequestT, ResponseT]):
         super().__init__(config, publisher)
 
         self.engine = engine
-        self.config = config
-        self.generate_endpoint = generate_endpoint
         self.publisher = publisher
         self.shutdown_event = shutdown_event
 
         self.serving_mode = config.serving_mode
-        # Dynamo always tokenises on the frontend for the atom backend.
-        # If that ever changes, expose a --use-atom-tokenizer flag and
-        # thread it through here instead of hard-coding True.
         self.skip_tokenizer_init = True
         self.enable_trace = False
 
-        # The InputParamManager converts the Dynamo preprocessed request
-        # (token_ids + sampling_options + stop_conditions) into the shape
-        # the engine expects.
-        tokenizer = engine.tokenizer if engine is not None else None
-        self.input_param_manager = InputParamManager(
-            tokenizer if not self.skip_tokenizer_init else None
-        )
+        self.input_param_manager = InputParamManager(None)
 
     async def start_profile(self, body: dict) -> dict:
         """Start atom profiling (torch profiler dump dir set at engine init)."""
@@ -158,7 +147,6 @@ class BaseWorkerHandler(BaseGenerativeHandler[RequestT, ResponseT]):
 
     @staticmethod
     def _generate_bootstrap_room() -> int:
-        """Generate a unique bootstrap room ID for disaggregated serving."""
         return random.randint(0, 2**63 - 1)
 
     def _get_bootstrap_info(self) -> tuple[str, int]:

@@ -27,7 +27,6 @@ work: wire in an atom abort call when atom grows one.
 
 import asyncio
 import logging
-import time
 from typing import Any, AsyncGenerator, Dict, Optional
 
 from dynamo._core import Context
@@ -36,7 +35,6 @@ from dynamo.atom.args import Config
 from dynamo.atom.publisher import DynamoAtomPublisher
 from dynamo.atom.request_handlers.handler_base import BaseWorkerHandler
 from dynamo.common.constants import DisaggregationMode
-from dynamo.common.utils.engine_response import normalize_finish_reason
 
 
 def _translate_finish_reason(atom_reason: Optional[str]) -> Optional[str]:
@@ -56,7 +54,7 @@ def _translate_finish_reason(atom_reason: Optional[str]) -> Optional[str]:
         return "length"
     if atom_reason == "eos" or atom_reason.startswith("stop"):
         return "stop"
-    return normalize_finish_reason(atom_reason)
+    return atom_reason
 
 
 def _build_sampling_params(
@@ -144,20 +142,27 @@ class DecodeWorkerHandler(BaseWorkerHandler):
         input_param = self._get_input_param(request)
         prompt_or_tokens = input_param.get("input_ids") or input_param.get("prompt")
 
-        # Disaggregated decode: extract bootstrap_info and use decode-only path
+        # Disaggregated decode: extract bootstrap_info from the request.
+        # Two paths deliver it depending on PrefillRouter mode:
+        #   Bootstrap path: request["bootstrap_info"] = {bootstrap_host, bootstrap_port, bootstrap_room}
+        #   Serial path: request["prefill_result"]["disaggregated_params"] = same fields
         bootstrap_info = None
         if self.serving_mode == DisaggregationMode.DECODE:
             bootstrap_info = request.get("bootstrap_info")
             if not bootstrap_info:
+                # Serial fallback: extract from prefill_result
+                prefill_result = request.get("prefill_result")
+                if isinstance(prefill_result, dict):
+                    bootstrap_info = prefill_result.get("disaggregated_params")
+            if not bootstrap_info:
                 raise RuntimeError(
-                    "bootstrap_info required for disaggregated decode"
+                    "bootstrap_info required for disaggregated decode "
+                    f"(keys: {list(request.keys())})"
                 )
 
         token_queue: asyncio.Queue = asyncio.Queue()
 
         def stream_callback(request_output) -> None:
-            # This fires on atom's EngineCoreOutputThread. Bounce onto the
-            # asyncio loop; keep the dict small to avoid per-token allocations.
             loop.call_soon_threadsafe(
                 token_queue.put_nowait,
                 {
@@ -168,7 +173,6 @@ class DecodeWorkerHandler(BaseWorkerHandler):
             )
 
         if bootstrap_info is not None:
-            # Disaggregated decode: engine receives KV from prefill worker
             def do_add_decode_only():
                 return self.engine.add_decode_only_request(
                     prompt_or_tokens,
@@ -182,75 +186,70 @@ class DecodeWorkerHandler(BaseWorkerHandler):
                 logging.error(f"Atom decode-only request failed: {e}")
                 raise RuntimeError(f"atom decode-only request failed: {e}")
         else:
-            # Aggregated: normal preprocess + add_request
-            def do_preprocess():
-                return self.engine.io_processor.preprocess(
+            def do_preprocess_and_add():
+                s = self.engine.io_processor.preprocess(
                     prompt_or_tokens, sampling_params, stream_callback=stream_callback
                 )
+                self.engine.core_mgr.add_request([s])
+                return s
             try:
-                seq = await loop.run_in_executor(None, do_preprocess)
+                seq = await loop.run_in_executor(None, do_preprocess_and_add)
             except Exception as e:
                 logging.error(f"Atom preprocess failed: {e}")
                 raise RuntimeError(f"atom preprocess failed: {e}")
-            self.engine.core_mgr.add_request([seq])
 
         prompt_tokens = seq.num_prompt_tokens
 
         request_id_future: asyncio.Future[str] = asyncio.Future()
         request_id_future.set_result(str(seq.id))
 
+        seq_id = seq.id
         completion_tokens = 0
-        async with self._cancellation_monitor(request_id_future, context):
-            while True:
-                if context.is_stopped():
-                    break
-                try:
-                    chunk = await asyncio.wait_for(token_queue.get(), timeout=300.0)
-                except asyncio.TimeoutError:
-                    # No tokens in 300s — the engine is likely stuck or the
-                    # request was silently dropped. First request may take
-                    # >60s due to aiter JIT kernel compilation.
-                    logging.warning(
-                        "Atom request %s timed out waiting for tokens (300s)", seq.id
+        try:
+            async with self._cancellation_monitor(request_id_future, context):
+                while True:
+                    if context.is_stopped():
+                        break
+                    try:
+                        chunk = await asyncio.wait_for(token_queue.get(), timeout=300.0)
+                    except asyncio.TimeoutError:
+                        # First request may take >60s due to aiter JIT compilation.
+                        logging.warning(
+                            "Atom request %s timed out waiting for tokens (300s)", seq_id
+                        )
+                        yield {"token_ids": [], "finish_reason": "cancelled"}
+                        break
+
+                    token_ids = chunk.get("token_ids") or []
+                    finished = chunk.get("finished", False)
+                    finish_reason = (
+                        _translate_finish_reason(chunk.get("finish_reason"))
+                        if finished
+                        else None
                     )
-                    yield {
-                        "token_ids": [],
-                        "finish_reason": "cancelled",
-                    }
-                    break
 
-                token_ids = chunk.get("token_ids") or []
-                finished = chunk.get("finished", False)
-                finish_reason = (
-                    _translate_finish_reason(chunk.get("finish_reason"))
-                    if finished
-                    else None
-                )
+                    # Empty non-final chunks can occur if the engine ticks without generating.
+                    if not token_ids and not finished:
+                        continue
 
-                # Empty, non-final chunks can happen if the engine ticks
-                # without generating — skip them.
-                if not token_ids and not finished:
-                    continue
+                    completion_tokens += len(token_ids)
+                    out: Dict[str, Any] = {"token_ids": token_ids}
+                    if finish_reason:
+                        out["finish_reason"] = finish_reason
+                        out["completion_usage"] = {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": prompt_tokens + completion_tokens,
+                            "prompt_tokens_details": None,
+                        }
 
-                completion_tokens += len(token_ids)
-                out: Dict[str, Any] = {"token_ids": token_ids}
-                if finish_reason:
-                    out["finish_reason"] = finish_reason
-                    out["completion_usage"] = {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": prompt_tokens + completion_tokens,
-                        "prompt_tokens_details": None,
-                    }
-
-                if not context.is_stopped():
                     yield out
 
-                if finished:
-                    break
-
-        # Dangling request in atom's io_processor map — prevent leak.
-        try:
-            self.engine.io_processor.requests.pop(seq.id, None)
-        except Exception:
-            pass
+                    if finished:
+                        break
+        finally:
+            # Prevent leak in atom's io_processor request map.
+            try:
+                self.engine.io_processor.requests.pop(seq_id, None)
+            except Exception:
+                pass
