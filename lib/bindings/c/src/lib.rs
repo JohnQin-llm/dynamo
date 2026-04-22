@@ -777,7 +777,12 @@ pub unsafe extern "C" fn create_routers(
         let mut prefill_config = kv_router_config;
         prefill_config.router_track_active_blocks = false;
 
-        let (prefill_tx, prefill_rx) = tokio::sync::oneshot::channel();
+        // Persistent watch channel: survives PrefillRouter activation so a
+        // later prefill-rejoin / decode-restart can re-publish via
+        // send_replace. See ModelManager::activate_prefill_router for the
+        // broader contract (lib/llm/src/discovery/model_manager.rs).
+        let (prefill_tx, prefill_rx) =
+            tokio::sync::watch::channel::<Option<dynamo_runtime::component::Endpoint>>(None);
         let prefill_router = PrefillRouter::new(
             prefill_rx,
             model_manager.clone(),
@@ -1362,7 +1367,7 @@ async fn init_preprocessor(
 fn spawn_prefill_discovery_watcher(
     drt: DistributedRuntime,
     target_namespace: String,
-    tx: tokio::sync::oneshot::Sender<dynamo_runtime::component::Endpoint>,
+    tx: tokio::sync::watch::Sender<Option<dynamo_runtime::component::Endpoint>>,
 ) {
     use dynamo_llm::model_card::ModelDeploymentCard;
     use dynamo_runtime::discovery::DiscoveryInstance;
@@ -1410,9 +1415,12 @@ fn spawn_prefill_discovery_watcher(
                             && let Ok(comp) = ns.component(component)
                         {
                             let ep = comp.endpoint(endpoint);
-                            if tx.send(ep).is_err() {
-                                tracing::debug!("PrefillRouter activation channel already closed");
-                            }
+                            // `send_replace` overwrites any previous value
+                            // and notifies every subscriber. If the channel
+                            // has no receivers left (all PrefillRouters
+                            // dropped), it still succeeds; there's nothing
+                            // to leak.
+                            tx.send_replace(Some(ep));
                             return;
                         }
                     }

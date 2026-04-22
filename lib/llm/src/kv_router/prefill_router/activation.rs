@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::Result;
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 
 use dynamo_kv_router::{PrefillLoadEstimator, config::KvRouterConfig};
 use dynamo_runtime::{
@@ -49,7 +49,7 @@ impl PrefillRouter {
 
     #[expect(clippy::too_many_arguments)]
     pub fn new(
-        activation_rx: oneshot::Receiver<Endpoint>,
+        mut activation_rx: watch::Receiver<Option<Endpoint>>,
         model_manager: Arc<ModelManager>,
         router_mode: RouterMode,
         kv_cache_block_size: u32,
@@ -78,28 +78,62 @@ impl PrefillRouter {
             activated: std::sync::atomic::AtomicBool::new(false),
         });
 
-        // Spawn background task to wait for activation
+        // Spawn background task to wait for activation.
+        //
+        // Fast path: if a prefill endpoint is already stored in the channel
+        // (prefill registered before decode), borrow_and_update returns
+        // Some(endpoint) immediately and we activate without waiting.
+        //
+        // Slow path: rx.changed() awakens when the prefill worker calls
+        // activate_prefill_router(). Cancellation token exits cleanly on
+        // worker-set teardown.
         let router_clone = router.clone();
         tokio::spawn(async move {
-            tokio::select! {
-                result = activation_rx => {
-                    let Ok(endpoint) = result else {
-                        tracing::debug!("Prefill router activation channel closed without receiving endpoint");
-                        return;
-                    };
-
-                    if let Err(e) = router_clone.activate(
+            // Fast path.
+            if let Some(endpoint) = activation_rx.borrow_and_update().clone() {
+                if let Err(e) = router_clone
+                    .activate(
                         endpoint,
-                        model_manager,
+                        model_manager.clone(),
                         kv_cache_block_size,
-                        kv_router_config,
+                        kv_router_config.clone(),
                         router_clone.prefill_load_estimator.clone(),
-                    ).await {
-                        tracing::error!(error = %e, "Failed to activate prefill router");
-                    }
+                    )
+                    .await
+                {
+                    tracing::error!(error = %e, "Failed to activate prefill router (fast path)");
                 }
-                _ = cancel_token.cancelled() => {
-                    tracing::debug!("Prefill router activation cancelled");
+                return;
+            }
+
+            // Slow path: wait for the first `send_replace(Some(..))`.
+            loop {
+                tokio::select! {
+                    res = activation_rx.changed() => {
+                        if res.is_err() {
+                            tracing::debug!("Prefill router activation channel closed without receiving endpoint");
+                            return;
+                        }
+                        let endpoint_opt = activation_rx.borrow_and_update().clone();
+                        let Some(endpoint) = endpoint_opt else { continue };
+
+                        if let Err(e) = router_clone.activate(
+                            endpoint,
+                            model_manager.clone(),
+                            kv_cache_block_size,
+                            kv_router_config.clone(),
+                            router_clone.prefill_load_estimator.clone(),
+                        ).await {
+                            tracing::error!(error = %e, "Failed to activate prefill router");
+                        }
+                        // Stop listening after first successful activation —
+                        // OnceLock semantics in `activate` prevent double-set.
+                        return;
+                    }
+                    _ = cancel_token.cancelled() => {
+                        tracing::debug!("Prefill router activation cancelled");
+                        return;
+                    }
                 }
             }
         });

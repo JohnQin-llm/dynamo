@@ -722,29 +722,31 @@ impl ModelWatcher {
             };
 
             // Create prefill chooser once if we're building pipelines
-            // Both chat and completions will share the same prefill chooser instance
+            // Both chat and completions will share the same prefill chooser instance.
+            //
+            // register_prefill_router always returns a watch::Receiver — a
+            // decode WorkerSet that re-registers (after a restart, say)
+            // subscribes to the same persistent channel as the first one,
+            // so it sees whichever endpoint is currently stored (if any).
             let model_name = card.name().to_string();
-            let prefill_chooser = self
-                .manager
-                .register_prefill_router(&model_name, &namespace)
-                .map(|rx| {
-                    // Create prefill-specific config with track_active_blocks disabled
-                    let mut prefill_config = self.router_config.kv_router_config.clone();
-                    prefill_config.router_track_active_blocks = false;
+            let prefill_chooser = {
+                let rx = self.manager.register_prefill_router(&model_name, &namespace);
+                let mut prefill_config = self.router_config.kv_router_config.clone();
+                prefill_config.router_track_active_blocks = false;
 
-                    PrefillRouter::new(
-                        rx,
-                        self.manager.clone(),
-                        self.router_config.router_mode,
-                        card.kv_cache_block_size,
-                        Some(prefill_config),
-                        self.prefill_load_estimator.clone(),
-                        self.router_config.enforce_disagg,
-                        model_name.clone(),
-                        namespace.clone(),
-                        card.runtime_config.enable_eagle,
-                    )
-                });
+                Some(PrefillRouter::new(
+                    rx,
+                    self.manager.clone(),
+                    self.router_config.router_mode,
+                    card.kv_cache_block_size,
+                    Some(prefill_config),
+                    self.prefill_load_estimator.clone(),
+                    self.router_config.enforce_disagg,
+                    model_name.clone(),
+                    namespace.clone(),
+                    card.runtime_config.enable_eagle,
+                ))
+            };
 
             // Create a new worker monitor for this WorkerSet. Each WorkerSet gets its own
             // monitor (1-to-1) since each monitor is scoped to this WorkerSet's Client/namespace.
