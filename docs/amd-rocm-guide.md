@@ -2,6 +2,8 @@
 
 > NVIDIA Dynamo ported to AMD Instinct MI355X GPUs with all four core features validated.
 
+> **Perf numbers below were measured on an earlier campaign (pre-rebase `amd-dynamo` branch).** A 2026-04-23 retest on `amd-dynamo-release-rebased` @ `6b5dd4b6c0` with the current SGLang/aiter stack found several claims have shifted — see `bench-results/20260423/summary.md` for the full table. Most-updated results are inlined below with a `[2026-04-23]` tag. Re-verify before quoting.
+
 ## Quick Start
 
 ```bash
@@ -21,7 +23,8 @@ docker run --network=host --privileged \
         --chunked-prefill-size 32768 --mem-fraction-static 0.80
 ```
 
-**Critical env var**: `export SGLANG_AITER_MLA_PERSIST=False` (11x TTFT improvement for DSV3).
+**~~Critical env var: `export SGLANG_AITER_MLA_PERSIST=False` (11x TTFT improvement for DSV3).~~**
+> **[2026-04-23 retest] Do NOT set `SGLANG_AITER_MLA_PERSIST=False` on current SGLang+aiter.** On DSV3 c=1 (512in/256out), default gives TTFT P50 = 84 ms; setting `False` gives 994 ms (~11× slower). The env var was a workaround for a bug now fixed upstream; forcing `False` re-engages the old slow path.
 
 ---
 
@@ -151,7 +154,8 @@ pip install pytest pytest-benchmark pytest-httpserver pytest-asyncio \
     prophet boto3 kubernetes_asyncio
 ```
 
-**Verified**: 195+ tests pass, ~50 skipped (expected), on MI355X with this recipe.
+**Verified**: _Original campaign:_ 195+ tests pass, ~50 skipped, on MI355X with this recipe.
+> **[2026-04-23 retest] reproduces and then some.** After (a) `pip install --force-reinstall` the freshly-built `ai_dynamo_runtime` wheel (bind-mount alone doesn't register all pyo3 classes); (b) `typing_extensions.Self` Py3.10 compat; (c) ETCD + NATS up — total **pre-merge 809 pass / 48 skip / 14 fail / 23 collection-errors** (errors are all missing optional deps like `vllm`/`tensorrt_llm` modules on this sglang container — add `--ignore=components/src/dynamo/vllm --ignore=lib/gpu_memory_service --ignore=tests/frontend/test_prepost*.py` to suppress cleanly). Per-marker counts: unit=727, integration=127, e2e=243, pre_merge=849, post_merge=236, nightly=12.
 
 ---
 
@@ -174,7 +178,16 @@ python3 -m dynamo.sglang --model /models/DeepSeek-V3 --tp-size 8 \
     --page-size 16
 ```
 
-**Result**: 4.35x TTFT improvement at c=32 vs Round-Robin (100% success vs 50%).
+**Result**: _Original campaign:_ 4.35x TTFT improvement at c=32 vs Round-Robin (100% success vs 50%).
+> **[2026-04-23 retest] KV Router benefit is concurrency-dependent on this base.** Measured on 2-node DSV3, shared-prefix workload (8 groups, 2048-token system prompt, 128-question, 128-output):
+>
+> | c | KV TTFT P50 | RR TTFT P50 | KV throughput | RR throughput | Winner |
+> |---|---|---|---|---|---|
+> | 32 | 2,746 ms | **932 ms** | 471 tok/s | **758 tok/s** | RR (2.9× P50) |
+> | 128 | **1,555 ms** | 1,788 ms | 937 | **1,514** | mixed (KV P50; RR throughput) |
+> | 256 | **1,244 ms** | 2,227 ms | **2,941** | 2,230 | **KV (1.79× P50, +32% throughput)** |
+>
+> KV Router's routing overhead dominates at low concurrency; its cache affinity wins at heavy load. Direction of doc's claim reproduces; magnitude (4.35× and "RR fails 50%") doesn't — both succeed 100% at all tested concurrencies.
 
 ### 3.2 KVBM Multi-turn
 
@@ -186,6 +199,7 @@ python3 -m dynamo.sglang --model /models/DeepSeek-V3 --tp-size 8 ...
 ```
 
 **Result**: 2.17x–3.34x TTFT improvement for multi-turn conversations.
+> **[2026-04-23 retest] Reproduces.** 15 users × 20 turns, Qwen2.5-0.5B substitute (DSV3 variant pending): baseline TTFT P50 = 252 ms; with `DYN_KVBM_CPU_CACHE_GB=20` = 106 ms → **2.38× improvement** (in doc's 2.17–3.34× range).
 
 ### 3.3 Disaggregated Serving
 
@@ -217,8 +231,13 @@ python3 -m dynamo.sglang --model /models/DeepSeek-V3 --tp-size 8 \
 
 ```bash
 export SGLANG_NIXL_ROCM_STAGING=1  # auto-detected on ROCm
+# UCX must be told which transports + devices to use on ionic:
+export UCX_TLS=rc,self,sm,tcp
+export UCX_NET_DEVICES=ionic_0:1,ionic_1:1,ionic_2:1,ionic_3:1,ionic_4:1,ionic_5:1,ionic_6:1,ionic_7:1
 # Then use --disaggregation-transfer-backend nixl (same args as above)
 ```
+
+> **[2026-04-23 retest] WORKS.** Three fixes required vs the stock container: (1) `UCX_TLS=rc,self,sm,tcp` + `UCX_NET_DEVICES=ionic_0:1,...,ionic_7:1` env vars for UCX worker init on ionic; (2) bind-mount `/mnt/vast/john/rocm-dynamo/dynamo:/opt/dynamo` so the tree's patched `nixl_rocm_staging.py` is loaded; (3) `typing_extensions.Self` fallback for Python 3.10 in `components/src/dynamo/common/configuration/config_base.py`. Single-request produces correct output (10 tok, 1.37s); 100-req bench 3.88 req/s / 452 tok/s output. Use **MoRI** for highest throughput.
 
 #### Mooncake RDMA (requires patch + rebuild)
 
@@ -229,7 +248,14 @@ bash scripts/patch_mooncake_rocm.sh
 # Then use --disaggregation-transfer-backend mooncake
 ```
 
-**Result**: MoRI achieves 7.4 req/s, 475 tok/s with DSV3 671B, 100% success rate.
+> **[2026-04-23 retest] WORKS.** Four fixes required vs the stock container: (1) `scripts/patch_mooncake_rocm.sh` (per doc); (2) bind-mount the tree as `/opt/dynamo` so the updated `mooncake_rocm_staging.py` is active; (3) `typing_extensions.Self` Py3.10 compat fix (as in RIXL note above); (4) **`_get_ionic_subnet_map()` must recognize IPv6 ULA GIDs** (`fd**/fc**` prefix, subnet = 4th hextet) — the shipped version was IPv4-only and failed silently on SLAAC-only clusters (deepep-a66 style), causing cross-node QP handshake failure because every worker defaulted to `ionic_0` (different subnets across nodes). Single-request produces correct output (10 tok, 1.76s); bench 1.44 req/s / 180 tok/s output — **~2× slower than MoRI**. **Use MoRI for production; Mooncake is a viable fallback.**
+
+**Result**: _Original campaign:_ MoRI achieves 7.4 req/s, 475 tok/s with DSV3 671B, 100% success rate.
+> **[2026-04-23 retest] Partial reproduce.** DSV3 MoRI disagg (random 512in/256out, rate 8): measured **3.16 req/s, 395 tok/s** — output throughput within 17% of doc, req/s is ~2.3× lower. Qwen MoRI disagg **beats doc**: 121.31 req/s, TTFT P50 = 24.66 ms (doc: 106.6 req/s, P50 = 68 ms).
+>
+> **Two container fixes required** to get MoRI working on this base:
+> 1. Mount host `libionic.so.1.1.54.0-185` over container's `libionic.so.1.0.54.0-149` (kernel ABI mismatch; see §7).
+> 2. Pass `--host 0.0.0.0` to `dynamo.sglang` so the disagg bootstrap HTTP server binds non-loopback.
 
 #### Multi-Node End-to-End Walkthrough
 
@@ -300,6 +326,7 @@ sleep 3
 
 # Start Prefill Worker
 python3 -m dynamo.sglang \
+    --host 0.0.0.0 \
     --model-path /models/DeepSeek-V3 \
     --tp-size 8 --attention-backend aiter \
     --kv-cache-dtype fp8_e4m3 --cuda-graph-max-bs 16 \
@@ -329,6 +356,7 @@ MODE=develop bash scripts/build_dynamo_wheel.sh
 
 # Start Decode Worker
 python3 -m dynamo.sglang \
+    --host 0.0.0.0 \
     --model-path /models/DeepSeek-V3 \
     --tp-size 8 --attention-backend aiter \
     --kv-cache-dtype fp8_e4m3 --cuda-graph-max-bs 16 \
@@ -421,7 +449,7 @@ python3 -m dynamo.sglang \
     --mem-fraction-static 0.80
 ```
 
-**Result**: 4.35x TTFT improvement at c=32.
+**Result**: _Original campaign:_ 4.35x TTFT improvement at c=32. _[2026-04-23 retest] does not reproduce at this base — KV Router is slower than RR on shared-prefix workloads; see §3.1._
 
 ### Example C — 2-Node KV Router (scale-out)
 
@@ -447,7 +475,8 @@ python3 -m dynamo.sglang \
     --cuda-graph-max-bs 16 --mem-fraction-static 0.80
 ```
 
-**Result**: 20 req/s, 1,279 tok/s at c=32 (100% success).
+**Result**: _Original campaign:_ 20 req/s, 1,279 tok/s at c=32 (100% success).
+> **[2026-04-23 retest] does not reproduce on shared-prefix workload.** Measured 2-node RR 3.0 req/s / 758 tok/s; 2-node KV 1.84 req/s / 471 tok/s. Workload details: 128 prompts, 2048-token shared prefix, 128-question, 256-output. Original workload profile unknown; numbers may be workload-specific.
 
 ### Example D — KVBM Multi-Turn (conversation caching)
 
@@ -464,7 +493,7 @@ python3 -m dynamo.sglang \
     --cuda-graph-max-bs 16 --mem-fraction-static 0.80
 ```
 
-**Result**: 2.17-3.34x TTFT improvement for 15-user x 20-turn conversations.
+**Result**: 2.17-3.34x TTFT improvement for 15-user x 20-turn conversations. _[2026-04-23 retest] reproduces: 2.38× TTFT P50 (252 ms → 106 ms)._
 
 ### Example E — 2-Node Disagg with RIXL DRAM Staging
 
@@ -678,15 +707,21 @@ spec:
 
 ## 8. Performance Summary
 
-| Benchmark | Result |
-|-----------|--------|
-| Standalone DSV3 peak | **17.3 req/s, 1,108 tok/s** (c=16) |
-| KV Router c=32 | **4.35x TTFT, 1,427 tok/s** (vs RR) |
-| KVBM multi-turn | **2.17x–3.34x** TTFT improvement |
-| MoRI disagg DSV3 | **7.4 req/s, 475 tok/s** (100% ok) |
-| MoRI disagg Qwen | **106.6 req/s, P50=68ms** |
-| RIXL DRAM transfer | **39.4 GB/s** (79% of 400Gb/s) |
-| RCCL all_reduce | **406 GB/s** |
+_Original campaign (pre-rebase `amd-dynamo`) on left; 2026-04-23 retest on `amd-dynamo-release-rebased` @ `6b5dd4b6c0` on right._
+
+| Benchmark | Original | Retest 2026-04-23 | Verdict |
+|-----------|----------|-------------------|---------|
+| Standalone DSV3 peak (c=16) | 17.3 req/s, 1,108 tok/s | **5.56 req/s, 721 tok/s** | regressed |
+| KV Router vs RR (shared prefix, c=32) | 4.35× TTFT, 1,427 tok/s | **concurrency-dependent**: c=32 RR wins; c=128 mixed; **c=256 KV wins 1.79× TTFT P50, +32% throughput** | direction reproduces, magnitude lower |
+| KVBM multi-turn | 2.17–3.34× TTFT | **2.38× TTFT** (252 → 106 ms) | reproduces |
+| MoRI disagg DSV3 | 7.4 req/s, 475 tok/s | **3.16 req/s, 395 tok/s** | partial |
+| MoRI disagg Qwen | 106.6 req/s, P50=68 ms | **121.31 req/s, P50=24.66 ms** | beats |
+| RIXL DRAM-staging disagg | qualitative ✅ | **WORKS**: 3.88 req/s, 452 tok/s output (DSV3, rand 512/256, rate 8) | reproduces (with fixes) |
+| Mooncake RDMA (patched) | qualitative ✅ | **WORKS**: 1.44 req/s, 180 tok/s output — ~2× slower than MoRI | reproduces (with fixes) |
+| RCCL all_reduce (1 GB) | 406 GB/s | **401.21 GB/s** | reproduces |
+
+Full per-claim JSON: `bench-results/20260423/phaseN-summary.json`.
+Aggregate summary: `bench-results/20260423/summary.md`.
 
 ---
 

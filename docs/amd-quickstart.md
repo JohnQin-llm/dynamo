@@ -283,7 +283,10 @@ export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 
 # Performance
 export ROCM_QUICK_REDUCE_QUANTIZATION=INT4
-export SGLANG_AITER_MLA_PERSIST=False  # Fix 11x TTFT on DeepSeek
+# Do NOT set SGLANG_AITER_MLA_PERSIST=False on current sglang+aiter —
+# 2026-04-23 retest shows default (unset) gives TTFT P50 = 84 ms,
+# setting False gives 994 ms (~11× slower). The env var was a workaround
+# for an upstream bug that has since been fixed.
 
 # Disagg timeouts
 export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1200
@@ -308,4 +311,4 @@ export SGLANG_DISAGGREGATION_WAITING_TIMEOUT=1200
 - [Feature Test Runbook](amd-feature-test-runbook.md) — full test suite, ionic debugging
 - [Deployment Guide](amd-rocm-guide.md) — containers, Kubernetes, production config
 - [System Design](amd-system-design.md) — architecture and data flow diagrams
-- [Performance Dashboard](mi355x-benchmark-dashboard.html) — benchmark results
+- [Retest results 2026-04-23](../bench-results/20260423/summary.md) — most recent perf verification table

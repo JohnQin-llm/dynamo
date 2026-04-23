@@ -112,10 +112,14 @@ from dynamo.sglang.rocm_dram_staging_common import (  # noqa: E402
 def _get_ionic_subnet_map() -> dict[str, str]:
     """Build device→subnet map by reading GID tables from sysfs.
 
-    Returns dict like ``{"ionic_0": "178", "ionic_2": "177", ...}`` where the
-    value is the third octet of the IPv4-mapped GID (the /24 subnet ID).
-    Only devices with IPv4-mapped GIDs (created by ``setup_ionic_network.sh``)
-    are included — devices without IPv4 are skipped.
+    Supports two GID formats:
+      1. IPv4-mapped (``::ffff:192.168.X.Y``): subnet = third IPv4 octet
+      2. IPv6 ULA (``fd93:16d3:59b6:XXXX::/64``): subnet = 4th hextet (the
+         per-fabric-subnet id). This is the format produced by SLAAC on
+         modern AINIC deployments (deepep-a66 generation, IPv6-only).
+
+    Returns dict like ``{"ionic_0": "150", "ionic_1": "14b", ...}``. Devices
+    that don't expose a recognizable GID are skipped.
     """
     subnet_map: dict[str, str] = {}
     for i in range(8):
@@ -129,17 +133,27 @@ def _get_ionic_subnet_map() -> dict[str, str]:
                     gid_hex = f.read().strip()
             except (OSError, IOError):
                 break
-            if not gid_hex or "ffff:" not in gid_hex:
+            if not gid_hex:
                 continue
             parts = gid_hex.split(":")
-            if len(parts) >= 8:
+            if len(parts) < 8:
+                continue
+            # IPv4-mapped: ::ffff:X.Y.Z.W  — the "ffff" is at parts[5] and
+            # the IPv4 octets live in parts[6:8] as two hextets.
+            if "ffff" in parts[5]:
                 try:
                     lo = int(parts[7], 16)
-                    subnet_octet = str(lo >> 8)  # byte[14] = third IPv4 octet
-                    subnet_map[dev] = subnet_octet
+                    subnet_map[dev] = str(lo >> 8)  # third IPv4 octet
                     break
                 except (ValueError, IndexError):
                     continue
+            # IPv6 ULA (`fd` / `fc`): take the 4th hextet as the subnet id.
+            # Skip link-local (`fe80:`) since those are per-interface only.
+            hextet0 = parts[0].lower()
+            if hextet0.startswith("fd") or hextet0.startswith("fc"):
+                # parts[3] is the 4th hextet, e.g. "0150" -> "150"
+                subnet_map[dev] = parts[3].lstrip("0") or "0"
+                break
     return subnet_map
 
 

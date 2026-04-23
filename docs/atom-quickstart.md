@@ -165,9 +165,10 @@ grep -E "KV bootstrap puller listening|Prefill completed|KV transfer: sent" /tmp
 grep -E "KV bootstrap: sent request|KV transfer received" /tmp/decode.log
 ```
 
-Reference wall-clock on MI355X with Qwen3-0.6B, cold decode worker:
-- Cold prefill (first request, includes aiter JIT compile): ~600-900 ms
-- Warm prefill + decode: 300-700 ms E2E for a 5-token prompt + 10 output tokens.
+Reference wall-clock on MI355X with Qwen3-0.6B (measured 2026-04-23 on chi2811):
+- **Cold prefill on a FRESH container** (aiter JIT compile from scratch, no disk cache): **~20 s** — dominated by `mha_batch_prefill_bf16_*` JIT build
+- **Cold prefill with populated `~/.cache/aiter`** (typical after one warmup run): ~600-900 ms
+- **Warm prefill + decode**: **~47 ms** E2E for a 5-token prompt + 10 output tokens (range 44–53 ms, mean across 4 follow-up requests)
 
 ## 5. Multi-node DeepSeek-R1 (TP=8 per role)
 

@@ -2,6 +2,8 @@
 
 > NVIDIA Dynamo adapted for AMD Instinct MI355X. All changes are additive (🆕 new / 🔧 patched) — the upstream codebase is untouched.
 
+> **Perf numbers below were originally measured on the pre-rebase `amd-dynamo` branch.** A 2026-04-23 retest on `amd-dynamo-release-rebased` @ `6b5dd4b6c0` revalidated RCCL, MoRI-Qwen, KVBM and inverted several others; see `docs/amd-rocm-guide.md#8-performance-summary` and `bench-results/20260423/summary.md` for the full table.
+
 ---
 
 ## 1. System Architecture
@@ -134,13 +136,13 @@ flowchart LR
 
 ### Transfer Backend Matrix
 
-| Backend | Status | Performance | Issue |
+| Backend | Status | Performance (campaign → 2026-04-23 retest) | Issue |
 |:--------|:------:|:------------|:------|
-| **🆕 MoRI RDMA** | ✅ | **106.6 req/s** (Qwen) · **7.4 req/s** (DSV3) | — |
-| **🆕 RIXL + DRAM Staging** | ✅ | RDMA via pinned host bounce | Monkey-patch, zero SGLang changes |
-| **🆕 Mooncake + ROCm patch** | ✅ | — | `bash scripts/patch_mooncake_rocm.sh` to enable |
+| **🆕 MoRI RDMA** | ✅ | Qwen: 106.6 → **121.31 req/s, P50=24.66 ms** (beats) · DSV3: 7.4 → **3.16 req/s, 395 tok/s** (output within 17%) | Needs host `libionic1 ≥ 54.0-185` mount + `--host 0.0.0.0` |
+| **🆕 RIXL + DRAM Staging** | ✅ | **[2026-04-23] WORKS.** Single-request: " Paris. The capital of France is Paris. The" (10 tok, 1.37s). Bench: 3.88 req/s, 452 tok/s output. Needs host `libionic1 ≥ 54.0-185`, `typing.Self` compat for py3.10, and running with the repo-source mooncake/nixl_rocm_staging overlaying `/opt/dynamo` in container | Monkey-patch, zero SGLang changes |
+| **🆕 Mooncake + ROCm patch** | ✅ | **[2026-04-23] WORKS.** Single-request: " Paris.\n\nThe capital of France is Paris." (10 tok, 1.76s). Bench: 1.44 req/s, 180 tok/s output (~2× slower than MoRI). Requires patch+rebuild + IPv6-subnet matching fix in `_get_ionic_subnet_map()` for SLAAC-only (IPv4-less) clusters | Apply patch on each node; MoRI still preferred for perf |
 | Mooncake RDMA (unpatched) | ❌ | — | `ibv_reg_mr ENOMEM` — no GDR on ionic |
-| Mooncake TCP | ⚠️ | 76.2 req/s (Qwen only) | DSV3 crashes |
+| Mooncake TCP | ⚠️ | _Campaign:_ 76.2 req/s (Qwen only). Not re-verified 2026-04-23 | DSV3 crashes |
 | RIXL / nixl (unpatched) | ❌ | — | VRAM registration fails |
 
 ### Ionic Subnet Matching
