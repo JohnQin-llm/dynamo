@@ -20,6 +20,7 @@ Environment variables:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import threading
@@ -27,7 +28,12 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
-from kvbm import BlockManager
+from kvbm import BlockManager, KvbmLeader, KvbmWorker
+
+try:
+    from kvbm._core import PyLayoutType  # type: ignore[attr-defined]
+except ImportError:  # pragma: no cover — older kvbm builds don't export this
+    PyLayoutType = None  # type: ignore[assignment]
 from kvbm.utils import is_dyn_runtime_enabled, nvtx_annotate
 
 if TYPE_CHECKING:
@@ -40,6 +46,29 @@ if is_dyn_runtime_enabled():
     from dynamo.runtime import DistributedRuntime
 
 _ENV_CPU_CACHE_GB = "DYN_KVBM_CPU_CACHE_GB"
+
+
+def _block_manager_accepts_kwargs() -> bool:
+    """Return True if the Rust `BlockManager` still accepts the v1 kwarg
+    surface (`num_layer`, `page_size`, `inner_dim`, ...). v2 builds only
+    accept positional `worker_id` and require an out-of-band `KvbmLeader` /
+    `KvbmWorker` pair for any actual pool work."""
+    try:
+        BlockManager(worker_id=0, num_layer=1)  # type: ignore[call-arg]
+    except TypeError:
+        return False
+    except Exception:
+        # Any other error (panic, runtime init failure) also means the v1
+        # signature no longer works end-to-end.
+        return False
+    return True
+
+
+# Module-scope singletons so the leader/worker handles outlive this connector
+# instance (KVBM drops them when they go out of scope).
+_leader_lock = threading.Lock()
+_leader: Optional["KvbmLeader"] = None
+_worker_handles: list = []
 
 
 def _get_cpu_cache_gb() -> float:
@@ -76,16 +105,28 @@ class SglangKvbmConnector:
         self,
         worker_id: int = 0,
         device_id: int = 0,
+        world_size: int = 1,
     ):
         self._worker_id = worker_id
         self._device_id = device_id
+        self._world_size = world_size
         self._block_manager: Optional[BlockManager] = None
+        # v2 handles: kept at module scope so they outlive worker subprocess
+        # churn; see _leader / _worker_handles above.
+        self._kvbm_worker: Optional[KvbmWorker] = None
         self._registered = False
         self._lock = threading.Lock()
+        self._v1_block_manager_available = _block_manager_accepts_kwargs()
 
         drt: Optional[object] = None
         if is_dyn_runtime_enabled():
-            drt = DistributedRuntime.detached()
+            try:
+                drt = DistributedRuntime.detached()
+            except Exception:
+                # When instantiated inside an sglang scheduler subprocess the
+                # distributed runtime is not attachable (no event loop); that's
+                # fine, the worker just operates without a runtime handle.
+                drt = None
         self._drt = drt
 
         self._cpu_cache_gb = _get_cpu_cache_gb()
@@ -162,6 +203,139 @@ class SglangKvbmConnector:
                 torch.float8_e4m3fn: "fp8_e4m3",
             }.get(dtype, "fp16")
 
+            if not self._v1_block_manager_available:
+                # v2 path: allocate the CPU pool through KvbmLeader + KvbmWorker.
+                # The leader is a module-level singleton because the Rust binding
+                # drops its ZMQ server when the handle goes out of scope; keeping
+                # the leader per-connector would tear it down between host-pool
+                # recreations on reload.
+                global _leader
+                if _leader is None:
+                    with _leader_lock:
+                        if _leader is None:
+                            _leader = KvbmLeader(self._world_size, drt=self._drt)
+                            logger.info(
+                                "KVBM v2: leader initialised (world_size=%d, drt=%s)",
+                                self._world_size,
+                                "set" if self._drt is not None else "none",
+                            )
+
+                k_buffer = getattr(device_pool, "k_buffer", None)
+                v_buffer = getattr(device_pool, "v_buffer", None)
+                if k_buffer is None or v_buffer is None:
+                    logger.warning(
+                        "KVBM v2: device_pool has no k_buffer/v_buffer — "
+                        "cannot derive KvbmWorker tensors; leaving worker unregistered"
+                    )
+                    self._registered = True
+                    return
+                tensors = list(k_buffer) + list(v_buffer)
+
+                # num_device_blocks = number of KV pages on the GPU.
+                # sglang's device pool typically exposes `page_num` or `size // page_size`.
+                num_device_blocks = int(
+                    getattr(device_pool, "page_num", None)
+                    or (getattr(device_pool, "size", 0) // page_size)
+                )
+                if num_device_blocks <= 0:
+                    logger.warning(
+                        "KVBM v2: could not derive num_device_blocks from device_pool; "
+                        "skipping KvbmWorker registration"
+                    )
+                    self._registered = True
+                    return
+
+                # Plumb outer_dim / inner_dim explicitly instead of letting
+                # the Rust side infer from tensor shapes. Two concerns:
+                #
+                # 1. Shape inference (default FullyContiguous) computes
+                #    `inner_dim = 0` for sglang's rank-3 per-layer tensors
+                #    `[n_tokens, head_num, head_dim]` because the formula
+                #    `shape[3..].product() / page_size` sees an empty slice.
+                #
+                # 2. sglang stores K and V in separate top-level tensors
+                #    (`kv_buffer[0]` vs `[1]`), and we flatten them as
+                #    `list(k_buffer) + list(v_buffer)` — giving
+                #    `2 * layer_num` per-layer tensors, each containing
+                #    ONLY K or ONLY V. That means each tensor's storage is
+                #    sized for outer_dim = 1, NOT outer_dim = 2. Telling
+                #    KvbmWorker outer_dim = 2 with these tensors fails with
+                #    `Storage size X is less than required size 2X`.
+                #
+                # Therefore always use outer_dim = 1 and
+                # inner_dim = head_num * head_dim (or head_dim on MLA,
+                # where head_num is already 1). The K/V split is implicit
+                # in the tensor count (2 * layer_num tensors).
+                kvbm_outer_dim = 1
+                kvbm_inner_dim = max(int(head_num), 1) * int(head_dim)
+
+                # sglang hands us one GPU tensor per layer (via
+                # `list(k_buffer) + list(v_buffer)`), so use `LayerSeparate`
+                # layout. FullyContiguous requires a single fused tensor
+                # which sglang's HiCache-compatible pools don't produce.
+                kvbm_layout = (
+                    PyLayoutType.LayerSeparate if PyLayoutType is not None else None
+                )
+
+                try:
+                    kvbm_worker_kwargs = dict(
+                        num_device_blocks=num_device_blocks,
+                        page_size=page_size,
+                        tensors=tensors,
+                        device_id=self._device_id,
+                        dtype_width_bytes=dtype.itemsize,
+                        drt=self._drt,
+                        outer_dim=kvbm_outer_dim,
+                        inner_dim=kvbm_inner_dim,
+                    )
+                    if kvbm_layout is not None:
+                        kvbm_worker_kwargs["device_layout_type"] = kvbm_layout
+                        kvbm_worker_kwargs["host_layout_type"] = kvbm_layout
+                        kvbm_worker_kwargs["disk_layout_type"] = kvbm_layout
+                    self._kvbm_worker = KvbmWorker(**kvbm_worker_kwargs)
+                    _worker_handles.append(self._kvbm_worker)
+                    self._registered = True
+                    logger.info(
+                        "KVBM v2 connector: registered worker %d with device_pool "
+                        "(num_device_blocks=%d, page_size=%d, tensors=%d, dtype=%s, "
+                        "outer_dim=%d, inner_dim=%d, cpu_pool=%.1f GB)",
+                        self._worker_id,
+                        num_device_blocks,
+                        page_size,
+                        len(tensors),
+                        dtype_str,
+                        kvbm_outer_dim,
+                        kvbm_inner_dim,
+                        self._cpu_cache_gb,
+                    )
+                    return
+                except BaseException as e:
+                    # Catch BaseException so Rust `pyo3_runtime.PanicException`
+                    # (which in older pyo3 does not inherit from Exception in
+                    # pyo3 < 0.22) also degrades gracefully rather than
+                    # killing the scheduler subprocess.
+                    #
+                    # Common failure modes observed in-tree:
+                    # - `PanicException: Unable to dynamically load "cuda"` →
+                    #   kvbm built as CUDA-only; rebuild with
+                    #   `maturin develop --no-default-features --features rocm`
+                    #   (see docs/design-docs/kvbm-rocm-build.md).
+                    # - `Validation failed: outer_dim: range [{min:1,max:2}]` →
+                    #   tensor shape infers outer_dim > 2 (e.g. Qwen3 MHA
+                    #   heads); KvbmWorker expects K/V split (2) or MLA
+                    #   fused (1). Pass explicit outer/inner dims from
+                    #   caller, or rely on sglang-native HiCache instead.
+                    logger.warning(
+                        "KVBM v2: KvbmWorker construction failed (%s: %s); "
+                        "falling through to sglang native HiCache.",
+                        type(e).__name__,
+                        str(e).splitlines()[0] if str(e) else "",
+                    )
+                    self._kvbm_worker = None
+                    self._registered = True
+                    return
+
+            # v1 path (legacy single-process BlockManager).
             self._block_manager = BlockManager(
                 worker_id=self._worker_id,
                 num_layer=num_layers,

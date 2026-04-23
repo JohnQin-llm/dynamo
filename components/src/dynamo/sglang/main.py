@@ -7,6 +7,12 @@ import sys
 
 import uvloop
 
+# KVBM connector patches must be installed before any `import sglang` elsewhere
+# in the process, so engine-side classes pick up the wrapped __init__ / IO paths.
+from dynamo.sglang import kvbm_integration
+
+kvbm_integration.install()
+
 from dynamo.common.config_dump import dump_config
 from dynamo.common.constants import DisaggregationMode
 from dynamo.common.utils.runtime import create_runtime
