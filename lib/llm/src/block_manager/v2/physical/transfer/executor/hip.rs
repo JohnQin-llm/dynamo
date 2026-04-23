@@ -74,7 +74,7 @@ pub fn execute_hip_transfer(
     // cudarc's CudaStream wraps an opaque handle that is ABI-compatible with
     // hipStream_t when built against the HIP compatibility layer.  The raw
     // pointer returned by cu_stream() is valid as a HIP stream handle.
-    let stream_handle = StreamHandle(unsafe { stream.cu_stream() as *mut std::ffi::c_void });
+    let stream_handle = StreamHandle(stream.cu_stream() as *mut std::ffi::c_void);
 
     match strategy {
         TransferStrategy::CudaAsyncH2D => {

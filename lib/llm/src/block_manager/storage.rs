@@ -68,12 +68,16 @@
 pub mod arena;
 pub mod cuda;
 pub mod disk;
+#[cfg(feature = "rocm")]
+pub mod hip;
 pub mod nixl;
 pub mod object;
 pub mod torch;
 
 pub use cuda::*;
 pub use disk::*;
+#[cfg(feature = "rocm")]
+pub use hip::*;
 pub use object::ObjectStorage;
 use torch::*;
 

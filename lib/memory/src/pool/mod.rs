@@ -3,11 +3,13 @@
 
 //! Memory pool for efficient device memory allocation in hot paths.
 
+#[cfg(feature = "cuda")]
 pub mod cuda;
 
 #[cfg(feature = "rocm")]
 pub mod hip;
 
+#[cfg(feature = "cuda")]
 pub use cuda::{CudaMemPool, CudaMemPoolBuilder};
 
 #[cfg(feature = "rocm")]

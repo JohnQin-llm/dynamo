@@ -12,6 +12,7 @@
 
 use dynamo_memory::gpu::hip::HipBackend;
 use dynamo_memory::gpu::types::*;
+use dynamo_memory::gpu::GpuDevice;
 
 use std::pin::Pin;
 use std::{marker::PhantomData, sync::Arc};
@@ -94,7 +95,7 @@ impl DynamoHipContextGuard {
     fn get_current_context() -> Option<ContextHandle> {
         let mut ctx: *mut std::ffi::c_void = std::ptr::null_mut();
         #[link(name = "amdhip64")]
-        extern "C" {
+        unsafe extern "C" {
             fn hipCtxGetCurrent(ctx: *mut *mut std::ffi::c_void) -> i32;
         }
         let result = unsafe { hipCtxGetCurrent(&mut ctx) };

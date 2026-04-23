@@ -38,6 +38,11 @@ testing = []
 testing-kvbm = []
 testing-nixl-gds = []
 
+# ROCm/HIP path: enables the HIP event completion checker and
+# (in a follow-up) the HIP transfer executor. Propagates the `rocm`
+# feature down to dynamo-memory so its GPU HAL exposes the HIP backend.
+rocm = ["dynamo-memory/rocm"]
+
 [dev-dependencies]
 dynamo-memory = { workspace = true, features = ["unsafe-slices"] }
 rstest = "0.26"

@@ -3,6 +3,8 @@
 
 pub mod context;
 mod cuda;
+#[cfg(feature = "rocm")]
+mod hip;
 mod memcpy;
 #[cfg(feature = "nccl")]
 mod nccl;

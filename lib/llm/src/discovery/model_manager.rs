@@ -5,7 +5,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use dashmap::{DashMap, mapref::entry::Entry};
 use dynamo_kv_router::{PrefillLoadEstimator, config::KvRouterConfig, protocols::WorkerId};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 
 use super::worker_monitor::LoadThresholdConfig;
 use super::{KvWorkerMonitor, Model, RuntimeConfigWatch, WorkerSet, runtime_config_watch};

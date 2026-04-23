@@ -11,20 +11,30 @@ repository.workspace = true
 description = "Memory management library for Dynamo"
 
 [features]
-default = []
+default = ["cuda"]
+
+# Platform backends. `cuda` is the upstream default and pulls in cudarc;
+# `rocm` enables the HIP code paths in `src/gpu/hip.rs` and
+# `src/pool/hip.rs`. A ROCm-only wheel (`--no-default-features --features rocm`)
+# builds without any CUDA runtime link-time dependency because cudarc is
+# marked `optional = true` and is only pulled in by the `cuda` feature.
+# Both features can be enabled simultaneously (cuda takes precedence in
+# `detect_backend()`); the two submodules compile independently.
+cuda = ["dep:cudarc"]
+rocm = []
 
 # feature to enable unsafe slices of memory descriptors
 # for advanced testing in other crates
 unsafe-slices = []
 
 # test features for hardware-specific tests
-testing-cuda = []
+testing-cuda = ["cuda"]
 testing-nixl = []
 testing-all = ["testing-cuda", "testing-nixl"]
 
 [dependencies]
 anyhow = { workspace = true }
-cudarc = { workspace = true }
+cudarc = { workspace = true, optional = true }
 nixl-sys = { version = "=0.10.1" }
 serde = { workspace = true}
 thiserror = { workspace = true }
@@ -38,6 +48,7 @@ offset-allocator = "0.2"
 [[bin]]
 name = "validate_numa_placement"
 path = "bin/validate_numa_placement.rs"
+required-features = ["cuda"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

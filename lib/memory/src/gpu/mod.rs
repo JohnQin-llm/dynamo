@@ -15,8 +15,13 @@
 
 pub mod types;
 
-#[cfg(all(feature = "cuda", feature = "rocm"))]
-compile_error!("Features 'cuda' and 'rocm' are mutually exclusive — enable only one.");
+// `cuda` and `rocm` may be enabled simultaneously — e.g. when a ROCm
+// consumer forwards `rocm` to dynamo-memory while upstream Cargo
+// defaults still pull in `cuda`. Both backends compile independently;
+// [`detect_backend`] returns "cuda" when both are active for
+// compatibility with existing callers. A future cleanup will gate
+// cudarc call sites behind `#[cfg(feature = "cuda")]` and revert this
+// to mutual-exclusion.
 
 #[cfg(feature = "cuda")]
 pub mod cuda;
@@ -125,7 +130,7 @@ pub fn detect_backend() -> &'static str {
         return "cuda";
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(all(feature = "rocm", not(feature = "cuda")))]
     {
         return "rocm";
     }

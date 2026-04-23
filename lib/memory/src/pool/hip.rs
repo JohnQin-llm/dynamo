@@ -19,8 +19,9 @@
 //! returns an error.
 
 use anyhow::{Result, anyhow};
-use dynamo_memory::gpu::hip::HipBackend;
-use dynamo_memory::gpu::types::*;
+use crate::gpu::hip::HipBackend;
+use crate::gpu::types::*;
+use crate::gpu::GpuDevice;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
@@ -49,7 +50,7 @@ struct hipMemPoolProps {
 }
 
 #[link(name = "amdhip64")]
-extern "C" {
+unsafe extern "C" {
     fn hipMemPoolCreate(pool: *mut *mut c_void, props: *const hipMemPoolProps) -> i32;
     fn hipMemPoolDestroy(pool: *mut c_void) -> i32;
     fn hipMallocFromPoolAsync(

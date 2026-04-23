@@ -76,7 +76,7 @@ pub fn execute_hip_transfer(
             TransferStrategy::CudaAsyncD2H => ctx.next_d2h_streams(),
             _ => ctx.next_h2d_streams(),
         };
-        let handle = StreamHandle(unsafe { s.cu_stream() as *mut std::ffi::c_void });
+        let handle = StreamHandle(s.cu_stream() as *mut std::ffi::c_void);
         (Some(s), handle)
     };
 

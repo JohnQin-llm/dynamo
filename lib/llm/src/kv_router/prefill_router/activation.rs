@@ -89,8 +89,10 @@ impl PrefillRouter {
         // worker-set teardown.
         let router_clone = router.clone();
         tokio::spawn(async move {
-            // Fast path.
-            if let Some(endpoint) = activation_rx.borrow_and_update().clone() {
+            // Fast path. Clone out of the `watch::Ref` before `.await` so the
+            // non-`Send` borrow doesn't straddle the suspension point.
+            let fast_path_endpoint = activation_rx.borrow_and_update().clone();
+            if let Some(endpoint) = fast_path_endpoint {
                 if let Err(e) = router_clone
                     .activate(
                         endpoint,

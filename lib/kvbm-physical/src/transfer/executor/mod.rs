@@ -3,7 +3,10 @@
 
 //! Transfer executors for different copy strategies.
 
+#[cfg(not(feature = "rocm"))]
 pub(super) mod cuda;
+#[cfg(feature = "rocm")]
+pub(super) mod hip;
 mod memcpy;
 mod nixl;
 
@@ -299,16 +302,39 @@ fn execute_direct_transfer(
         }
         TransferStrategy::CudaAsyncH2D
         | TransferStrategy::CudaAsyncD2H
-        | TransferStrategy::CudaAsyncD2D => Ok(cuda::execute_cuda_transfer(
-            src,
-            dst,
-            src_block_ids,
-            dst_block_ids,
-            layer_range,
-            strategy,
-            cuda_stream,
-            ctx,
-        )?),
+        | TransferStrategy::CudaAsyncD2D => {
+            #[cfg(feature = "rocm")]
+            {
+                // HIP backend reuses the Cuda* strategy enum variants as
+                // direction/semantic markers. The cudarc CudaStream handle
+                // is ABI-compatible with hipStream_t under ROCm's compat
+                // layer, so we pass `None` and let the HIP executor
+                // acquire its own stream (it extracts the raw handle via
+                // `cu_stream()`).
+                let _ = cuda_stream;
+                Ok(hip::execute_hip_transfer(
+                    src,
+                    dst,
+                    src_block_ids,
+                    dst_block_ids,
+                    layer_range,
+                    strategy,
+                    None,
+                    ctx,
+                )?)
+            }
+            #[cfg(not(feature = "rocm"))]
+            Ok(cuda::execute_cuda_transfer(
+                src,
+                dst,
+                src_block_ids,
+                dst_block_ids,
+                layer_range,
+                strategy,
+                cuda_stream,
+                ctx,
+            )?)
+        }
         TransferStrategy::NixlRead
         | TransferStrategy::NixlWrite
         | TransferStrategy::NixlReadFlipped

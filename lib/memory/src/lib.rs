@@ -20,16 +20,23 @@ pub mod numa;
 /// Offset-based buffer views into underlying storage.
 pub mod offset;
 
-/// CUDA memory pool utilities.
+/// GPU memory pool utilities (cuda / hip backends).
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 pub mod pool;
 
 /// Common imports for working with memory types.
 pub mod prelude;
 
+/// GPU abstraction across CUDA and HIP. The `hip` submodule is gated
+/// by the `rocm` feature. CUDA users see the same surface unchanged.
+pub mod gpu;
+
+#[cfg(feature = "cuda")]
 mod device;
 #[cfg(target_os = "linux")]
 mod disk;
 mod external;
+#[cfg(feature = "cuda")]
 mod pinned;
 mod system;
 mod tensor;
@@ -38,6 +45,7 @@ mod tensor;
 mod tests;
 
 pub use arena::{ArenaAllocator, ArenaBuffer, ArenaError};
+#[cfg(feature = "cuda")]
 pub use device::DeviceStorage;
 #[cfg(target_os = "linux")]
 pub use disk::DiskStorage;
@@ -45,7 +53,9 @@ pub use external::ExternalDeviceMemory;
 #[cfg(target_os = "linux")]
 pub use numa::{NumaNode, is_numa_disabled, is_numa_enabled};
 pub use offset::OffsetBuffer;
+#[cfg(feature = "cuda")]
 pub use pinned::PinnedStorage;
+#[cfg(feature = "cuda")]
 pub use pool::{CudaMemPool, CudaMemPoolBuilder};
 pub use system::SystemStorage;
 pub use tensor::{TensorDescriptor, TensorDescriptorExt};
@@ -99,7 +109,7 @@ pub enum StorageError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    // #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda")]
     #[error("CUDA error: {0}")]
     Cuda(#[from] cudarc::driver::DriverError),
 

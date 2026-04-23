@@ -64,7 +64,7 @@ struct HipDeviceProperties {
 // ---------------------------------------------------------------------------
 
 #[link(name = "amdhip64")]
-extern "C" {
+unsafe extern "C" {
     fn hipGetDeviceCount(count: *mut c_int) -> i32;
     fn hipSetDevice(device_id: c_int) -> i32;
     fn hipDevicePrimaryCtxRetain(ctx: *mut *mut c_void, device: c_int) -> i32;

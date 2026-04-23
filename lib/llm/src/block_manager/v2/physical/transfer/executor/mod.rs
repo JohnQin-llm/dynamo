@@ -3,7 +3,10 @@
 
 //! Transfer executors for different copy strategies.
 
+#[cfg(not(feature = "rocm"))]
 pub(super) mod cuda;
+#[cfg(feature = "rocm")]
+pub(super) mod hip;
 mod memcpy;
 mod nixl;
 
@@ -95,15 +98,30 @@ fn execute_direct_transfer(
         | TransferStrategy::CudaAsyncD2H
         | TransferStrategy::CudaAsyncD2D
         | TransferStrategy::CudaBlockingH2D
-        | TransferStrategy::CudaBlockingD2H => Ok(cuda::execute_cuda_transfer(
-            src,
-            dst,
-            src_block_ids,
-            dst_block_ids,
-            layer_range,
-            strategy,
-            ctx,
-        )?),
+        | TransferStrategy::CudaBlockingD2H => {
+            #[cfg(feature = "rocm")]
+            {
+                Ok(hip::execute_hip_transfer(
+                    src,
+                    dst,
+                    src_block_ids,
+                    dst_block_ids,
+                    layer_range,
+                    strategy,
+                    ctx,
+                )?)
+            }
+            #[cfg(not(feature = "rocm"))]
+            Ok(cuda::execute_cuda_transfer(
+                src,
+                dst,
+                src_block_ids,
+                dst_block_ids,
+                layer_range,
+                strategy,
+                ctx,
+            )?)
+        }
         TransferStrategy::NixlRead
         | TransferStrategy::NixlWrite
         | TransferStrategy::NixlReadFlipped

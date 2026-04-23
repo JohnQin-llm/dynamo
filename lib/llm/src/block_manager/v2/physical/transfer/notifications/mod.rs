@@ -16,11 +16,15 @@ use tracing::warn;
 use uuid::Uuid;
 
 pub mod cuda_event;
+#[cfg(feature = "rocm")]
+pub mod hip_event;
 pub mod nixl_events;
 pub mod nixl_status;
 pub mod notification;
 
 pub use cuda_event::CudaEventChecker;
+#[cfg(feature = "rocm")]
+pub use hip_event::HipEventChecker;
 pub use nixl_events::{RegisterNixlNotification, process_nixl_notification_events};
 pub use nixl_status::NixlStatusChecker;
 pub use notification::TransferCompleteNotification;

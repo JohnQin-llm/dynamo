@@ -27,6 +27,10 @@ block-manager = ["dep:nixl-sys", "dep:cudarc", "dep:nix", "dep:aligned-vec"]
 nccl = ["dep:cudarc", "cudarc/nccl"]  # Enable NCCL collective operations
 block-manager-bench = ["block-manager", "testing-full", "dep:clap", "dep:indicatif"]
 cuda = ["dep:cudarc"]
+# ROCm/HIP path: enables the HIP backend in the block_manager storage,
+# block transfer, and v2 physical transfer executor/notifications paths.
+# Propagates `rocm` down to dynamo-memory so its GPU HAL exposes HipBackend.
+rocm = ["dynamo-memory/rocm"]
 integration = ["dynamo-runtime/integration"]
 media-ffmpeg = ["dep:video-rs", "dep:ffmpeg-next", "dep:memfile"]
 bench = ["dynamo-kv-router/bench"]
