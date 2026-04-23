@@ -2,13 +2,34 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 title: KVBM Performance Evaluation Plan
-status: draft
+status: executed 2026-04-23
 ---
 
 Plan for evaluating the KV Block Manager's performance impact on Dynamo
 inference — both as a standalone feature comparison (KVBM on vs off) and
 as a ROCm-vs-CUDA parity check for the HIP-backed build landed in
 [docs/design-docs/kvbm-rocm-build.md](../design-docs/kvbm-rocm-build.md).
+
+> **Execution:** 2026-04-23 on chi2811 (MI355X × 8, ROCm 7.2.0).
+> 44 runs total across Phases 0–3. Results + scripts at
+> [bench-results/20260423/kvbm-sweep/REPORT.md](../../../bench-results/20260423/kvbm-sweep/REPORT.md).
+> Headline: Qwen3-0.6B multi-turn c=128 → **4.1× TTFT P99
+> improvement** (825→201 ms, +9.4 % req/s) with `cpu20-ssd100`.
+> DSV3 TP=8 single-turn c=32 → **3.1× TTFT P99 improvement**
+> (4522→1471 ms, +13.5 % req/s). MLA geometry, world_size=8 ZMQ
+> handshake, and HIP backend all validated end-to-end.
+>
+> **Follow-ups landed 2026-04-23 (post-sweep):**
+> - `/metrics` endpoint on sglang `KvbmLeader` — `58eec96abe`
+> - Counter bridge from sglang HiCache into `kvbm_*` Prometheus
+>   counters — `48f8efb6c7`
+> - `hicache_size` override gated on estimated device KV to avoid
+>   the ~2 TB host-pool allocation on DSV3 TP=8 and the new
+>   `host > device` assertion failure on Qwen3 — `1ae2bab0dc` +
+>   `307f98e585`
+> - `DYN_KVBM_HICACHE_WRITE_POLICY` knob + disk-only CPU auto-buffer
+>   to mitigate the long-in-short-out −58 % and ssd-only 135 s P99
+>   regressions — `45ea46ca44`
 
 ## Goals
 

@@ -3,7 +3,7 @@
 
 use super::*;
 
-mod leader;
+pub mod leader;
 mod utils;
 mod worker;
 

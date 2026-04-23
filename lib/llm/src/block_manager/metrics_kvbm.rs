@@ -11,11 +11,66 @@ use dynamo_runtime::metrics::prometheus_names::{
     },
     sanitize_prometheus_name,
 };
+use dynamo_runtime::config::environment_names::kvbm as env_kvbm;
 use prometheus::{Gauge, IntCounter, Opts, Registry};
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, thread};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, OnceLock},
+    thread,
+};
 use tokio::{net::TcpListener, sync::Notify};
 
 use crate::http::service::{RouteDoc, metrics::router};
+
+/// Process-wide metrics instance. The first caller of [`spawn_kvbm_metrics_once`]
+/// creates the axum `/metrics` server on the configured port; subsequent calls
+/// return a clone of the same instance, avoiding a double-bind panic when both
+/// the sglang `KvbmLeader` and the vLLM `KvConnectorLeader` run in the same
+/// process.
+static GLOBAL_KVBM_METRICS: OnceLock<KvbmMetrics> = OnceLock::new();
+
+/// `DYN_KVBM_METRICS=1|true` — enable the `/metrics` HTTP endpoint.
+pub fn kvbm_metrics_endpoint_enabled() -> bool {
+    std::env::var(env_kvbm::DYN_KVBM_METRICS)
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+/// `DYN_KVBM_METRICS_PORT` — port for the `/metrics` HTTP endpoint. Falls back
+/// to 6880 if the env var is missing or not a valid u16.
+pub fn parse_kvbm_metrics_port() -> u16 {
+    match std::env::var(env_kvbm::DYN_KVBM_METRICS_PORT) {
+        Ok(val) => match val.trim().parse::<u16>() {
+            Ok(port) => port,
+            Err(_) => {
+                tracing::warn!(
+                    "[kvbm] Invalid DYN_KVBM_METRICS_PORT='{}', falling back to 6880",
+                    val
+                );
+                6880
+            }
+        },
+        Err(_) => 6880,
+    }
+}
+
+/// Create or return the process-wide [`KvbmMetrics`] instance. When
+/// `DYN_KVBM_METRICS` is set the first call spawns the axum HTTP server on
+/// [`parse_kvbm_metrics_port`]; every subsequent call hands back a clone of
+/// the already-initialised instance, so every KVBM code path ends up writing
+/// into the same Prometheus registry.
+pub fn spawn_kvbm_metrics_once() -> KvbmMetrics {
+    GLOBAL_KVBM_METRICS
+        .get_or_init(|| {
+            KvbmMetrics::new(
+                &KvbmMetricsRegistry::default(),
+                kvbm_metrics_endpoint_enabled(),
+                parse_kvbm_metrics_port(),
+            )
+        })
+        .clone()
+}
 
 #[derive(Clone, Debug)]
 pub struct KvbmMetrics {

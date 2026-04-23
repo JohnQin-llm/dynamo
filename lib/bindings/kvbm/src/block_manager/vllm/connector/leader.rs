@@ -5,7 +5,7 @@ pub mod recorder;
 pub mod slot;
 
 use super::*;
-use dynamo_llm::block_manager::metrics_kvbm::{KvbmMetrics, KvbmMetricsRegistry};
+use dynamo_llm::block_manager::metrics_kvbm::{KvbmMetrics, spawn_kvbm_metrics_once};
 use slot::{ConnectorSlotManager, SlotError, SlotManager, SlotState};
 
 use crate::block_manager::BlockManagerBuilder;
@@ -103,11 +103,9 @@ impl KvConnectorLeader {
         let leader = leader_py.get_inner().clone();
         let handle: Handle = get_current_tokio_handle();
 
-        let kvbm_metrics = KvbmMetrics::new(
-            &KvbmMetricsRegistry::default(),
-            kvbm_metrics_endpoint_enabled(),
-            parse_kvbm_metrics_port(),
-        );
+        // Shared with sglang's `KvbmLeader` via a process-wide OnceLock so
+        // running both connectors doesn't double-bind the metrics port.
+        let kvbm_metrics = spawn_kvbm_metrics_once();
         let kvbm_metrics_clone = kvbm_metrics.clone();
 
         let slot_manager_cell = Arc::new(OnceLock::new());
@@ -704,29 +702,3 @@ impl PyKvConnectorLeader {
     }
 }
 
-pub fn kvbm_metrics_endpoint_enabled() -> bool {
-    std::env::var(env_kvbm::DYN_KVBM_METRICS)
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-}
-
-pub fn parse_kvbm_metrics_port() -> u16 {
-    match std::env::var(env_kvbm::DYN_KVBM_METRICS_PORT) {
-        Ok(val) => match val.trim().parse::<u16>() {
-            Ok(port) => port,
-            Err(_) => {
-                tracing::warn!(
-                    "[kvbm] Invalid DYN_KVBM_METRICS_PORT='{}', falling back to 6880",
-                    val
-                );
-                6880
-            }
-        },
-        Err(_) => {
-            tracing::warn!(
-                "DYN_KVBM_METRICS_PORT not present or couldn’t be interpreted, falling back to 6880"
-            );
-            6880
-        }
-    }
-}

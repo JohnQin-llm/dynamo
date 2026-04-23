@@ -7,15 +7,12 @@ use crate::block_manager::BlockManagerBuilder;
 use crate::block_manager::vllm::connector::leader::slot::{
     ConnectorSlotManager, SlotManager, SlotState,
 };
-use crate::block_manager::vllm::connector::leader::{
-    kvbm_metrics_endpoint_enabled, parse_kvbm_metrics_port,
-};
 use crate::block_manager::{distributed::KvbmLeader as PyKvbmLeader, vllm::KvbmRequest};
 use crate::get_current_tokio_handle;
 use anyhow;
 use dynamo_llm::block_manager::connector::protocol::RequestType;
 use dynamo_llm::block_manager::kv_consolidator::EventSource;
-use dynamo_llm::block_manager::metrics_kvbm::{KvbmMetrics, KvbmMetricsRegistry};
+use dynamo_llm::block_manager::metrics_kvbm::{KvbmMetrics, spawn_kvbm_metrics_once};
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Handle;
@@ -80,12 +77,9 @@ impl KvConnectorLeader {
         let leader = leader_py.get_inner().clone();
         let handle: Handle = get_current_tokio_handle();
 
-        let kvbm_metrics = KvbmMetrics::new(
-            &KvbmMetricsRegistry::default(),
-            kvbm_metrics_endpoint_enabled(),
-            parse_kvbm_metrics_port(),
-        );
-
+        // Shared with sglang's KvbmLeader via the process-wide OnceLock so
+        // running both connectors doesn't double-bind the metrics port.
+        let kvbm_metrics = spawn_kvbm_metrics_once();
         let kvbm_metrics_clone = kvbm_metrics.clone();
 
         let slot_manager_cell = Arc::new(OnceLock::new());

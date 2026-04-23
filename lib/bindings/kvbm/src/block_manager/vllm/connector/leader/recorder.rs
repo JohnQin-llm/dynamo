@@ -101,11 +101,10 @@ impl KvConnectorLeaderRecorder {
         let leader = leader_py.get_inner().clone();
         let handle: Handle = get_current_tokio_handle();
 
-        let kvbm_metrics = KvbmMetrics::new(
-            &KvbmMetricsRegistry::default(),
-            kvbm_metrics_endpoint_enabled(),
-            parse_kvbm_metrics_port(),
-        );
+        // Shared with sglang's KvbmLeader via the process-wide OnceLock so
+        // the recorder doesn't double-bind the metrics port.
+        let kvbm_metrics =
+            dynamo_llm::block_manager::metrics_kvbm::spawn_kvbm_metrics_once();
         let kvbm_metrics_clone = kvbm_metrics.clone();
 
         let token = CancellationToken::new();

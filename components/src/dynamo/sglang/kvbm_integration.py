@@ -39,12 +39,124 @@ logger = logging.getLogger(__name__)
 
 _ENV_CPU_CACHE_GB = "DYN_KVBM_CPU_CACHE_GB"
 _ENV_DISK_CACHE_GB = "DYN_KVBM_DISK_CACHE_GB"
+_ENV_HICACHE_WRITE_POLICY = "DYN_KVBM_HICACHE_WRITE_POLICY"
+
+
+def _positional_or_kw(name: str, args: tuple, kwargs: dict, pos: int):
+    """Fetch a sglang HiCache arg from either kwargs or positional slot."""
+    if name in kwargs:
+        return kwargs[name]
+    if pos < len(args):
+        return args[pos]
+    return None
+
+
+def _token_count(args: tuple, kwargs: dict) -> int:
+    """sglang passes `device_indices` as positional arg 2 (after
+    `device_pool`, `host_indices`) for both load/backup. Its length is the
+    number of KV tokens being transferred. Guard against unexpected shapes
+    so the observer never crashes the hot path."""
+    idx = _positional_or_kw("device_indices", args, kwargs, pos=2)
+    if idx is None:
+        return 0
+    try:
+        return int(idx.numel() if hasattr(idx, "numel") else len(idx))
+    except Exception:
+        return 0
+
+
+# Module-level cache for the `_core` pyfunctions so we resolve them once
+# per process. Set to `False` sentinel (not `None`) on import failure so
+# subsequent calls skip cleanly without re-importing.
+_record_funcs = None  # type: ignore[assignment]
+
+
+def _load_record_funcs():
+    """Locate `kvbm_record_*` pyfunctions on `dynamo._core` the first time
+    we need them. Degrades to no-ops if the Rust binding is missing (older
+    kvbm wheel) so upgrading is non-breaking."""
+    global _record_funcs
+    if _record_funcs is not None:
+        return _record_funcs
+    _ensure_kvbm_on_path()
+    try:
+        from kvbm import _core  # type: ignore
+
+        _record_funcs = {
+            "offload_d2h": getattr(_core, "kvbm_record_offload_d2h", None),
+            "onboard_h2d": getattr(_core, "kvbm_record_onboard_h2d", None),
+            "onboard_d2d": getattr(_core, "kvbm_record_onboard_d2d", None),
+            "host_hit_rate": getattr(_core, "kvbm_record_host_hit_rate", None),
+            "disk_hit_rate": getattr(_core, "kvbm_record_disk_hit_rate", None),
+        }
+    except Exception:
+        _record_funcs = {}
+    return _record_funcs
+
+
+def _record_offload_d2h(n: int) -> None:
+    fn = _load_record_funcs().get("offload_d2h")
+    if fn is not None:
+        try:
+            fn(int(n))
+        except Exception:
+            pass
+
+
+def _record_onboard_h2d(n: int) -> None:
+    fn = _load_record_funcs().get("onboard_h2d")
+    if fn is not None:
+        try:
+            fn(int(n))
+        except Exception:
+            pass
+
+# Minimum CPU buffer auto-provisioned when the user configures disk-only
+# KVBM under write_through. Without a CPU buffer the NIXL POSIX backend
+# gets the prefill block synchronously on every eviction; at c=32 the
+# disk write queue saturates and TTFT P99 explodes (135 s observed in
+# the 2026-04-23 eval, ssd-200 multi-turn workload).
+_DISK_ONLY_CPU_BUFFER_GB = 8.0
+
+
+def _get_disk_cache_gb() -> float:
+    val = os.environ.get(_ENV_DISK_CACHE_GB, "0")
+    try:
+        return float(val)
+    except ValueError:
+        return 0.0
+
+
+def _get_hicache_write_policy_override() -> Optional[str]:
+    """Opt-in workload-level gate. Set `DYN_KVBM_HICACHE_WRITE_POLICY=write_back`
+    (or `write_through`) to override sglang's default per deployment.
+
+    The motivation is the long-in-short-out regression observed in the
+    2026-04-23 evaluation: under sglang's default `write_through`, every
+    prefill block is mirrored into the host pool even when the workload
+    has no prefix reuse, causing a 58% throughput regression at c=128.
+    `write_back` delays the mirror until the second hit per block, which
+    skips unique random inputs entirely.
+
+    Returns None if the env var is unset or not a recognised value (lets
+    sglang keep the user's CLI-provided policy intact).
+    """
+    val = os.environ.get(_ENV_HICACHE_WRITE_POLICY, "").strip().lower()
+    if val in ("write_through", "write_back"):
+        return val
+    if val:
+        logger.warning(
+            "%s='%s' is not a recognised write policy; ignoring",
+            _ENV_HICACHE_WRITE_POLICY,
+            val,
+        )
+    return None
 
 
 def _get_cpu_cache_gb() -> float:
     val = os.environ.get(_ENV_CPU_CACHE_GB, "0")
     try:
-        return float(val)
+        cpu_gb = float(val)
     except ValueError:
         logger.warning(
             "%s='%s' is not a valid float; treating as disabled",
@@ -52,6 +164,32 @@ def _get_cpu_cache_gb() -> float:
             val,
         )
         return 0.0
+    # Disk-only + write_through is a known stall trigger (no host buffer to
+    # absorb the synchronous eviction writes the NIXL POSIX backend issues
+    # on every prefill block). Auto-provision a small CPU buffer and warn
+    # so the user can decide whether to keep it or raise it.
+    disk_gb = _get_disk_cache_gb()
+    if cpu_gb <= 0 and disk_gb > 0:
+        policy = (
+            _get_hicache_write_policy_override()
+            or os.environ.get("DYN_KVBM_DEFAULT_WRITE_POLICY", "write_through")
+        )
+        if policy == "write_through":
+            logger.warning(
+                "KVBM: disk-only config (%s=0, %s=%s) with write_through will "
+                "synchronously block prefill on every eviction. "
+                "Auto-provisioning %.1f GB of CPU cache buffer; set %s>0 to "
+                "customise or %s=write_back to defer the disk write.",
+                _ENV_CPU_CACHE_GB,
+                _ENV_DISK_CACHE_GB,
+                disk_gb,
+                _DISK_ONLY_CPU_BUFFER_GB,
+                _ENV_CPU_CACHE_GB,
+                _ENV_HICACHE_WRITE_POLICY,
+            )
+            os.environ[_ENV_CPU_CACHE_GB] = str(_DISK_ONLY_CPU_BUFFER_GB)
+            return _DISK_ONLY_CPU_BUFFER_GB
+    return cpu_gb
 
 
 def kvbm_enabled() -> bool:
@@ -176,12 +314,61 @@ def _patch_server_args():
         if not getattr(self, "enable_hierarchical_cache", False):
             self.enable_hierarchical_cache = True
             logger.info("KVBM: auto-enabling --enable-hierarchical-cache")
-        # Only override hicache_size if user didn't set hicache_ratio or hicache_size explicitly.
-        if getattr(self, "hicache_size", 0) in (None, 0) and getattr(
-            self, "hicache_ratio", None
-        ) in (None, 0, 0.0):
-            self.hicache_size = int(gb)
-            logger.info("KVBM: auto-setting --hicache-size=%d (GB)", int(gb))
+        policy_override = _get_hicache_write_policy_override()
+        if policy_override is not None:
+            current = getattr(self, "hicache_write_policy", None)
+            if current != policy_override:
+                self.hicache_write_policy = policy_override
+                logger.info(
+                    "KVBM: forcing --hicache-write-policy=%s (was %r) via %s",
+                    policy_override,
+                    current,
+                    _ENV_HICACHE_WRITE_POLICY,
+                )
+        # Pin sglang's host-tier to DYN_KVBM_CPU_CACHE_GB whenever that value
+        # is large enough to clear sglang's `host_size > device_size`
+        # assertion. Otherwise sglang's default `hicache_ratio=2.0` keeps
+        # the host pool sized at 2 × GPU_KV / rank, which on big models
+        # (DSV3 TP=8 at mf=0.85 → ~2 TB) blocks allocation for minutes but
+        # at least satisfies the invariant. We only override when we can
+        # safely guarantee the assertion holds.
+        if getattr(self, "hicache_size", 0) in (None, 0):
+            tp = max(int(getattr(self, "tp_size", 1) or 1), 1)
+            mf = float(getattr(self, "mem_fraction_static", 0.0) or 0.0)
+            # Rough: each MI300-class GPU has ~192 GB usable; device KV
+            # per rank ≈ mem_fraction_static × 192 (sglang already
+            # partitions by TP inside the scheduler when computing the
+            # per-rank device pool).
+            approx_device_gb = mf * 192 if mf > 0 else 0.0
+            if mf > 0 and gb > approx_device_gb:
+                self.hicache_size = int(gb)
+                # Forcing ratio=0 stops sglang from recomputing
+                # size = ratio × GPU_KV.
+                self.hicache_ratio = 0
+                logger.info(
+                    "KVBM: setting --hicache-size=%d (GB), --hicache-ratio=0 "
+                    "(device KV ~%.0f GB/rank at mem_fraction_static=%.2f, TP=%d)",
+                    int(gb),
+                    approx_device_gb,
+                    mf,
+                    tp,
+                )
+            else:
+                logger.warning(
+                    "KVBM: not pinning --hicache-size=%d GB because it is "
+                    "smaller than the estimated device KV "
+                    "(~%.0f GB/rank at mem_fraction_static=%.2f, TP=%d). "
+                    "sglang will keep its default ratio=%s, which allocates "
+                    "%.0f GB per rank. To force the KVBM size instead, lower "
+                    "--mem-fraction-static or raise DYN_KVBM_CPU_CACHE_GB.",
+                    int(gb),
+                    approx_device_gb,
+                    mf,
+                    tp,
+                    getattr(self, "hicache_ratio", "?"),
+                    approx_device_gb
+                    * float(getattr(self, "hicache_ratio", 0) or 0.0),
+                )
 
     ServerArgs.__post_init__ = _patched_post_init
 
@@ -234,17 +421,26 @@ def _wrap_host_pool(cls):
         result = orig_load(self, *args, **kwargs)
         conn = getattr(self, "_kvbm_connector", None)
         if conn is not None and conn.registered:
-            # Observe only: sglang has already moved bytes. We log once per call
-            # via KVBM's nvtx marker inside the connector; no extra overhead on
-            # the hot path beyond the attribute read above.
-            pass
+            # Bridge sglang's host→device transfer into the KVBM Prometheus
+            # counter. sglang calls this per-layer; only bump on layer 0 so
+            # the counter reflects block counts, not layer-blocks.
+            layer_id = _positional_or_kw("layer_id", args, kwargs, pos=3)
+            if layer_id is not None and int(layer_id) == 0:
+                n = _token_count(args, kwargs)
+                if n:
+                    _record_onboard_h2d(n)
         return result
 
     def _patched_backup(self, *args, **kwargs):  # type: ignore[no-untyped-def]
         result = orig_backup(self, *args, **kwargs)
         conn = getattr(self, "_kvbm_connector", None)
         if conn is not None and conn.registered:
-            pass
+            # Bridge sglang's device→host transfer into the KVBM Prometheus
+            # counter. Called once per block (all layers together), so count
+            # tokens unconditionally.
+            n = _token_count(args, kwargs)
+            if n:
+                _record_offload_d2h(n)
         return result
 
     cls.__init__ = _patched_init

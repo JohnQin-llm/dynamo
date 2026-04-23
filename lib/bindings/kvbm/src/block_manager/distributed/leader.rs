@@ -7,6 +7,10 @@ use derive_getters::Dissolve;
 use llm_rs::block_manager::distributed::{
     KvbmLeader as KvbmLeaderImpl, KvbmLeaderConfig, KvbmLeaderNumBlocksConfig,
 };
+use llm_rs::block_manager::metrics_kvbm::{
+    KvbmMetrics, kvbm_metrics_endpoint_enabled, parse_kvbm_metrics_port, spawn_kvbm_metrics_once,
+};
+use pyo3::wrap_pyfunction;
 use utils::{get_leader_zmq_ack_url, get_leader_zmq_pub_url};
 
 use dynamo_runtime::config::environment_names::kvbm::cpu_cache as env_cpu_cache;
@@ -56,6 +60,10 @@ fn get_leader_init_timeout_secs(override_key: &str) -> u64 {
 pub struct KvbmLeader {
     leader: Arc<KvbmLeaderImpl>,
     drt: Option<Arc<rs::DistributedRuntime>>,
+    /// Kept alive for the leader's lifetime so the `/metrics` axum task
+    /// tracked via `shutdown_notify` stays up. Shared with any vLLM
+    /// connector running in the same process via `spawn_kvbm_metrics_once`.
+    _metrics: Option<KvbmMetrics>,
 }
 
 impl KvbmLeader {
@@ -103,9 +111,86 @@ impl KvbmLeader {
         let leader =
             rt.block_on(async move { KvbmLeaderImpl::new(config).await.map_err(to_pyerr) })?;
 
+        // Boot the Prometheus endpoint when DYN_KVBM_METRICS is set. Idempotent
+        // across callers thanks to the OnceLock in `spawn_kvbm_metrics_once`, so
+        // this is safe when a vLLM KvConnectorLeader is also running in-proc.
+        let metrics = if kvbm_metrics_endpoint_enabled() {
+            let m = spawn_kvbm_metrics_once();
+            tracing::info!(
+                "[kvbm] metrics endpoint enabled on :{} (sglang distributed leader)",
+                parse_kvbm_metrics_port()
+            );
+            Some(m)
+        } else {
+            None
+        };
+
         Ok(Self {
             leader: Arc::new(leader),
             drt,
+            _metrics: metrics,
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// Observer-mode Python helpers
+//
+// The sglang integration runs KVBM as an observer: sglang's HiRadixCache
+// owns the actual bytes, and our Python `_patched_load` / `_patched_backup`
+// wrappers see the transfers after the fact. Expose thin pyfunctions that
+// increment the process-wide KVBM Prometheus counters so the /metrics
+// endpoint reflects real sglang HiCache activity instead of staying at 0.
+//
+// Each helper is a no-op when DYN_KVBM_METRICS is not set (the global
+// metrics registry was created with `create_endpoint=false`, so counters
+// exist but the axum server doesn't — incrementing them is harmless).
+// ---------------------------------------------------------------------------
+
+/// Record `n` blocks moved device → host (sglang `backup_from_device_all_layer`).
+#[pyfunction]
+fn kvbm_record_offload_d2h(n: u64) {
+    spawn_kvbm_metrics_once().offload_blocks_d2h.inc_by(n);
+}
+
+/// Record `n` blocks moved host → device (sglang `load_to_device_per_layer`).
+/// Callers should bump this only once per unique block (not per layer).
+#[pyfunction]
+fn kvbm_record_onboard_h2d(n: u64) {
+    spawn_kvbm_metrics_once().onboard_blocks_h2d.inc_by(n);
+}
+
+/// Record `n` blocks moved disk → device.
+#[pyfunction]
+fn kvbm_record_onboard_d2d(n: u64) {
+    spawn_kvbm_metrics_once().onboard_blocks_d2d.inc_by(n);
+}
+
+/// Record `n` prefix tokens matched against the host pool.
+#[pyfunction]
+fn kvbm_record_matched_tokens(n: u64) {
+    spawn_kvbm_metrics_once().matched_tokens.inc_by(n);
+}
+
+/// Set the host-cache hit-rate gauge (0.0 – 1.0).
+#[pyfunction]
+fn kvbm_record_host_hit_rate(rate: f64) {
+    spawn_kvbm_metrics_once().host_cache_hit_rate.set(rate);
+}
+
+/// Set the disk-cache hit-rate gauge (0.0 – 1.0).
+#[pyfunction]
+fn kvbm_record_disk_hit_rate(rate: f64) {
+    spawn_kvbm_metrics_once().disk_cache_hit_rate.set(rate);
+}
+
+/// Register the `kvbm_record_*` helpers on a pyo3 module.
+pub fn register_metrics_pyfunctions(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(kvbm_record_offload_d2h, m)?)?;
+    m.add_function(wrap_pyfunction!(kvbm_record_onboard_h2d, m)?)?;
+    m.add_function(wrap_pyfunction!(kvbm_record_onboard_d2d, m)?)?;
+    m.add_function(wrap_pyfunction!(kvbm_record_matched_tokens, m)?)?;
+    m.add_function(wrap_pyfunction!(kvbm_record_host_hit_rate, m)?)?;
+    m.add_function(wrap_pyfunction!(kvbm_record_disk_hit_rate, m)?)?;
+    Ok(())
 }

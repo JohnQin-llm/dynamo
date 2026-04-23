@@ -34,6 +34,8 @@ pub fn add_to_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<distributed::PyNcclBootstrap>()?;
     m.add_class::<distributed::PyNcclCommRef>()?;
 
+    distributed::leader::register_metrics_pyfunctions(m)?;
+
     vllm::add_to_module(m)?;
 
     Ok(())
@@ -118,7 +120,7 @@ impl BlockManager {
         config = config.model(model_config.build().map_err(to_pyerr)?);
 
         let (leader, drt) = if let Some(leader) = leader {
-            let (leader, rt) = leader.dissolve();
+            let (leader, rt, _metrics) = leader.dissolve();
 
             if !disable_device_pool {
                 config = config.device_layout(
@@ -307,7 +309,7 @@ impl BlockManagerBuilder {
         })?;
 
         // Get (inner leader handle, runtime) from the provided leader.
-        let (leader_inner, drt) = leader.dissolve();
+        let (leader_inner, drt, _metrics) = leader.dissolve();
 
         let cancel_token = CancellationToken::new();
 
