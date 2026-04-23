@@ -338,7 +338,11 @@ impl Worker for KvConnectorWorker {
             // block on the the completion of the last layer
             // todo(ryan): capture the context, pass this to the scheduler to do the await on another thread
             // or put the event on a stream and use stream waits to keep it all on device.
+            #[cfg(feature = "block-manager-cuda")]
             event_sync_blocking(self.layer_events[self.layers_complete - 1]);
+            // ROCm build: layer events are CUDA-event handles from torch's
+            // CUDA-compat layer; HIP doesn't use this event surface. The
+            // scheduler synchronises via NIXL notifications instead.
             for operation in &offloading_operations {
                 tracing::debug!(
                     request_id = %operation.request_id,
@@ -559,12 +563,15 @@ impl PyKvConnectorWorker {
     }
 }
 
+#[cfg(feature = "block-manager-cuda")]
 use cudarc::driver::sys::{
     CUcontext, CUevent, cuCtxGetCurrent, cuEventSynchronize, cudaError_enum,
 };
+#[cfg(feature = "block-manager-cuda")]
 use std::ptr;
 
 // todo(ryan): we will need this if we farm off the cuEventSynchronize to another thread
+#[cfg(feature = "block-manager-cuda")]
 fn _get_current_context() -> CUcontext {
     let mut ctx: CUcontext = ptr::null_mut();
     let status = unsafe { cuCtxGetCurrent(&mut ctx) };
@@ -577,6 +584,7 @@ fn _get_current_context() -> CUcontext {
     ctx
 }
 
+#[cfg(feature = "block-manager-cuda")]
 pub fn event_sync_blocking(event: u64) {
     let status = unsafe { cuEventSynchronize(event as CUevent) };
     assert_eq!(

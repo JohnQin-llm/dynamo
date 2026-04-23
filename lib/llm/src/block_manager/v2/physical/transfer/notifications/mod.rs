@@ -15,6 +15,7 @@ use tokio::time::interval;
 use tracing::warn;
 use uuid::Uuid;
 
+#[cfg(feature = "block-manager-cuda")]
 pub mod cuda_event;
 #[cfg(feature = "rocm")]
 pub mod hip_event;
@@ -22,6 +23,7 @@ pub mod nixl_events;
 pub mod nixl_status;
 pub mod notification;
 
+#[cfg(feature = "block-manager-cuda")]
 pub use cuda_event::CudaEventChecker;
 #[cfg(feature = "rocm")]
 pub use hip_event::HipEventChecker;

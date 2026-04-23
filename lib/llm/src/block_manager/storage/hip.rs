@@ -235,6 +235,17 @@ impl StorageAllocator<HipPinnedStorage> for HipPinnedAllocator {
     }
 }
 
+/// Internal discriminator for `HipDeviceStorage` lifecycle. `Owned` → we
+/// allocated via `HipBackend::malloc` and must free on drop; `Torch` → we
+/// borrowed a device pointer from a PyTorch tensor and must NOT free
+/// (the `Arc<dyn TorchTensor>` kept here prevents the upstream allocation
+/// from being released while we hold a pointer into it).
+#[derive(Debug)]
+enum HipDeviceStorageType {
+    Owned,
+    Torch { _tensor: std::sync::Arc<dyn TorchTensor> },
+}
+
 /// HIP device memory storage
 #[derive(Debug)]
 pub struct HipDeviceStorage {
@@ -242,6 +253,7 @@ pub struct HipDeviceStorage {
     size: usize,
     device_id: i32,
     handles: RegistrationHandles,
+    storage_type: HipDeviceStorageType,
 }
 
 // SAFETY: DevicePtr wraps an opaque device address. The pointer itself does
@@ -269,12 +281,55 @@ impl HipDeviceStorage {
             size,
             device_id: device_id as i32,
             handles: RegistrationHandles::new(),
+            storage_type: HipDeviceStorageType::Owned,
         })
     }
 
     /// Get the device ordinal.
     pub fn device_id(&self) -> i32 {
         self.device_id
+    }
+
+    /// Wrap a tensor provided by PyTorch as a HIP-device-storage view. Mirrors
+    /// `storage::cuda::DeviceStorage::new_from_torch` so downstream code that
+    /// calls `DeviceStorage::new_from_torch(ctx, tensor)` compiles under ROCm
+    /// (where `DeviceStorage = HipDeviceStorage` via the aliases in
+    /// `storage.rs`). `_ctx` is ignored because `HipDeviceStorage` already
+    /// carries its own device ordinal and does not require a per-call context.
+    pub fn new_from_torch(
+        _ctx: &dynamo_memory::gpu::ContextHandle,
+        tensor: std::sync::Arc<dyn TorchTensor>,
+    ) -> Result<Self, StorageError> {
+        let device = tensor.device();
+        let TorchDevice::Cuda(device_id) = device else {
+            return Err(StorageError::InvalidConfig("Tensor is not on GPU!".into()));
+        };
+        let ptr_value = tensor.data_ptr();
+        let size = tensor.size_bytes();
+        let ptr = DevicePtr::from(ptr_value);
+        // The tensor is assumed to already be on the correct HIP device; we
+        // do not call `Hip::device_or_create` here because the KV caches are
+        // already initialised by the upstream engine (sglang). We hold an
+        // `Arc<dyn TorchTensor>` inside `storage_type` so the upstream
+        // allocation isn't freed while this `HipDeviceStorage` holds a
+        // pointer into it — and so `Drop` can skip `HipBackend::free`
+        // (which would double-free the torch allocation).
+        Ok(Self {
+            ptr,
+            size,
+            device_id: device_id as i32,
+            handles: RegistrationHandles::new(),
+            storage_type: HipDeviceStorageType::Torch { _tensor: tensor },
+        })
+    }
+
+    /// Opaque device-context accessor to mirror `DeviceStorage::context()` in
+    /// the CUDA backend. Returns the ROCm `ContextHandle` for the device this
+    /// storage lives on.
+    pub fn context(&self) -> dynamo_memory::gpu::ContextHandle {
+        Hip::device(self.device_id as usize)
+            .or_else(|| Hip::device_or_create(self.device_id as usize).ok())
+            .expect("HIP context should exist for device that owns this storage")
     }
 }
 
@@ -303,8 +358,15 @@ impl Storage for HipDeviceStorage {
 impl Drop for HipDeviceStorage {
     fn drop(&mut self) {
         self.handles.release();
-        if let Err(e) = HipBackend::free(self.ptr) {
-            tracing::warn!("hipFree failed: {}", e);
+        match self.storage_type {
+            HipDeviceStorageType::Owned => {
+                if let Err(e) = HipBackend::free(self.ptr) {
+                    tracing::warn!("hipFree failed: {}", e);
+                }
+            }
+            // Torch-owned: the `Arc<dyn TorchTensor>` inside `storage_type`
+            // keeps the upstream allocation alive; we must NOT free.
+            HipDeviceStorageType::Torch { .. } => {}
         }
     }
 }
@@ -330,23 +392,33 @@ impl RegisterableStorage for HipDeviceStorage {
 /// Allocator for HipDeviceStorage
 pub struct HipDeviceAllocator {
     device_id: usize,
+    ctx: dynamo_memory::gpu::ContextHandle,
 }
 
 impl Default for HipDeviceAllocator {
     fn default() -> Self {
-        Hip::device_or_create(0).expect("Failed to create HIP context");
-        Self { device_id: 0 }
+        let ctx = Hip::device_or_create(0).expect("Failed to create HIP context");
+        Self { device_id: 0, ctx }
     }
 }
 
 impl HipDeviceAllocator {
     pub fn new(device_id: usize) -> Result<Self, StorageError> {
-        Hip::device_or_create(device_id)?;
-        Ok(Self { device_id })
+        let ctx = Hip::device_or_create(device_id)?;
+        Ok(Self { device_id, ctx })
     }
 
     pub fn device_id(&self) -> usize {
         self.device_id
+    }
+
+    /// Opaque device-context accessor; mirrors
+    /// `storage::cuda::DeviceAllocator::ctx() -> &Arc<CudaContext>` so that
+    /// downstream code calling `DeviceAllocator::new(id)?.ctx()` type-checks
+    /// under the ROCm aliases in `storage.rs`. Returns a reference to the
+    /// ROCm `ContextHandle` owned by this allocator.
+    pub fn ctx(&self) -> &dynamo_memory::gpu::ContextHandle {
+        &self.ctx
     }
 }
 
@@ -355,3 +427,4 @@ impl StorageAllocator<HipDeviceStorage> for HipDeviceAllocator {
         HipDeviceStorage::new(self.device_id, size)
     }
 }
+

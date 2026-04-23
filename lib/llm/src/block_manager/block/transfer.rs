@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod context;
+#[cfg(feature = "block-manager-cuda")]
 mod cuda;
 #[cfg(feature = "rocm")]
 mod hip;
@@ -213,6 +214,7 @@ where
             tx.send(()).unwrap();
             Ok(rx)
         }
+        #[cfg(feature = "block-manager-cuda")]
         TransferStrategy::CudaAsyncH2D
         | TransferStrategy::CudaAsyncD2H
         | TransferStrategy::CudaAsyncD2D => {
@@ -262,6 +264,20 @@ where
                 Ok(rx)
             }
         }
+        // On ROCm builds the CUDA async strategies are never selected by the
+        // HIP storage backend's WriteToStrategy impls; if one somehow arrives
+        // here error out instead of silently no-oping. Actual transfers go
+        // through v2/physical/transfer/executor/hip.rs.
+        #[cfg(all(feature = "rocm", not(feature = "block-manager-cuda")))]
+        TransferStrategy::CudaAsyncH2D
+        | TransferStrategy::CudaAsyncD2H
+        | TransferStrategy::CudaAsyncD2D
+        | TransferStrategy::CudaBlockingH2D
+        | TransferStrategy::CudaBlockingD2H => Err(TransferError::ExecutionError(format!(
+            "CUDA transfer strategy {:?} requested on ROCm build; use Memcpy \
+             or Nixl strategies instead, or route via the v2 physical HIP executor",
+            RB::write_to_strategy()
+        ))),
         TransferStrategy::Nixl(transfer_type) => {
             let transfer_fut = nixl::write_blocks_to(sources, targets, &ctx, transfer_type)?;
 

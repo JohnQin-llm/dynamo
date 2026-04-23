@@ -199,7 +199,7 @@ impl KvbmWorker {
 #[pymethods]
 impl KvbmWorker {
     #[new]
-    #[pyo3(signature = (num_device_blocks, page_size, tensors, device_id=0, dtype_width_bytes=2, drt=None, layout_blocking=false, device_layout_type=None, host_layout_type=None, disk_layout_type=None, rank=None, world_size=None, nccl_comm_ref=None))]
+    #[pyo3(signature = (num_device_blocks, page_size, tensors, device_id=0, dtype_width_bytes=2, drt=None, layout_blocking=false, device_layout_type=None, host_layout_type=None, disk_layout_type=None, rank=None, world_size=None, nccl_comm_ref=None, outer_dim=None, inner_dim=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         num_device_blocks: usize,
@@ -215,6 +215,18 @@ impl KvbmWorker {
         rank: Option<i32>,
         world_size: Option<i32>,
         nccl_comm_ref: Option<PyObject>,
+        // Caller-provided KV geometry. When both are set the Rust side
+        // skips tensor-shape inference and validates directly. Skipping
+        // inference is the right move when the upstream framework
+        // (sglang, vLLM, trtllm) has a layout the Rust `load_and_validate_tensors`
+        // doesn't recognise — e.g. sglang's `[n_tokens, head_num, head_dim]`
+        // per-layer K/V tensors which default-infer to `inner_dim = 0`.
+        //
+        // Validation ranges (from KvbmWorkerConfig): outer_dim ∈ [1,2]
+        // (1 = MLA fused, 2 = standard K/V split); inner_dim ≥ 1
+        // (typically `head_num * head_dim` for MHA, `head_dim` for MLA).
+        outer_dim: Option<usize>,
+        inner_dim: Option<usize>,
     ) -> PyResult<Self> {
         let drt: Option<Arc<rs::DistributedRuntime>> = Python::with_gil(|py| {
             if let Some(obj) = drt {
@@ -254,7 +266,16 @@ impl KvbmWorker {
         // When NCCL is disabled, pass None for rank/world_size so the worker is consistently in sharded mode.
         let worker_rank = if nccl_config.is_enabled() { rank } else { None };
 
-        let config = KvbmWorkerConfig::builder()
+        // `KvbmWorkerConfig::builder()` is an owning builder — each setter
+        // consumes `self` and returns a new builder. We chain the base
+        // setters that are always present, then fold in the optional
+        // `outer_dim`/`inner_dim` overrides using `Option::map`.
+        //
+        // Omitting `outer_dim` / `inner_dim` when the Python caller didn't
+        // supply them preserves the existing shape-inference code path
+        // (which trtllm + vllm connectors rely on). The sglang connector
+        // always plumbs both so the Rust side skips inference.
+        let base = KvbmWorkerConfig::builder()
             .cancel_token(get_current_cancel_token())
             .num_device_blocks(num_device_blocks)
             .page_size(page_size)
@@ -279,9 +300,16 @@ impl KvbmWorker {
             .leader_pub_url(get_leader_zmq_pub_url())
             .leader_ack_url(get_leader_zmq_ack_url())
             .rank(worker_rank)
-            .nccl_config(nccl_config)
-            .build()
-            .map_err(to_pyerr)?;
+            .nccl_config(nccl_config);
+        let with_outer = match outer_dim {
+            Some(v) => base.outer_dim(Some(v)),
+            None => base,
+        };
+        let with_inner = match inner_dim {
+            Some(v) => with_outer.inner_dim(Some(v)),
+            None => with_outer,
+        };
+        let config = with_inner.build().map_err(to_pyerr)?;
 
         let worker = rt
             .block_on(async move {

@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::block_manager::v2::kernels::OperationalCopyBackend;
 use anyhow::Result;
+#[cfg(feature = "block-manager-cuda")]
 use cudarc::driver::{CudaContext, CudaEvent, CudaStream};
 use derive_builder::Builder;
 use nixl_sys::XferRequest;

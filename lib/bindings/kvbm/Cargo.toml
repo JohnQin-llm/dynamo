@@ -21,11 +21,19 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["block-manager"]
-block-manager = ["dynamo-llm/block-manager", "dep:dlpark", "dep:cudarc"]
-nccl = ["block-manager", "dynamo-llm/nccl", "cudarc/nccl"]  # Enable NCCL collective operations for replicated mode
+# block-manager: HAL-neutral core + default CUDA backend (existing behaviour).
+block-manager = ["dynamo-llm/block-manager", "dep:dlpark", "block-manager-cuda"]
+block-manager-cuda = ["dep:cudarc", "dynamo-llm/block-manager-cuda"]
+nccl = ["block-manager-cuda", "dynamo-llm/nccl", "cudarc/nccl"]  # NCCL replicated mode (NVIDIA)
+# ROCm build: `maturin develop --no-default-features --features rocm`
+rocm = ["dynamo-llm/rocm", "dep:dlpark"]
 
 [dependencies]
-dynamo-llm = { path = "../../llm" }
+# `default-features = false` so kvbm-py3's own feature flags control whether
+# the CUDA (`block-manager-cuda`) or ROCm (`rocm`) backend is active in
+# dynamo-llm. Each kvbm-py3 feature above forwards the matching dynamo-llm
+# feature explicitly.
+dynamo-llm = { path = "../../llm", default-features = false }
 dynamo-runtime = { path = "../../runtime" }
 
 anyhow = { version = "1" }

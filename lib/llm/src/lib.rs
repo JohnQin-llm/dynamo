@@ -40,7 +40,13 @@ pub mod tokens;
 pub mod types;
 pub mod utils;
 
-#[cfg(feature = "block-manager")]
+#[cfg(all(feature = "block-manager-cuda", feature = "rocm"))]
+compile_error!(
+    "features `block-manager-cuda` and `rocm` are mutually exclusive; \
+     build with --no-default-features --features rocm for a pure-ROCm binary"
+);
+
+#[cfg(any(feature = "block-manager", feature = "rocm"))]
 pub mod block_manager;
 
 #[cfg(feature = "cuda")]

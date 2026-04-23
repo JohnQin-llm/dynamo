@@ -38,9 +38,14 @@
 //! ```
 
 pub mod capabilities;
+// `checksum` uses `cudarc::runtime::cudaMemcpy` directly — ROCm build skips
+// it pending a HIP-backed round-trip verification helper.
+#[cfg(feature = "block-manager-cuda")]
 pub mod checksum;
 pub mod context;
 pub mod executor;
+// `fill` uses cudarc driver APIs directly — ROCm build skips pending HIP port.
+#[cfg(feature = "block-manager-cuda")]
 pub mod fill;
 pub mod nixl_agent;
 pub mod notifications;
@@ -56,7 +61,9 @@ mod tests;
 pub use crate::block_manager::v2::memory::StorageKind;
 
 pub use capabilities::TransferCapabilities;
+#[cfg(feature = "block-manager-cuda")]
 pub use checksum::{BlockChecksum, compute_block_checksums, compute_layer_checksums};
+#[cfg(feature = "block-manager-cuda")]
 pub use fill::{FillPattern, fill_blocks, fill_layers};
 pub use nixl_agent::{NixlAgent, NixlBackendConfig};
 pub use options::{TransferOptions, TransferOptionsBuilder};

@@ -21,6 +21,15 @@ pub mod numa_allocator;
 pub mod offload;
 pub mod pool;
 pub mod storage;
+// The v2 physical-transfer subsystem is currently CUDA-only (its
+// TransferContext, executors, manager, and checksum helpers all use
+// `cudarc::driver::{CudaContext, CudaStream, CudaEvent}`). On a pure-ROCm
+// build we compile it out; data-plane transfers on AMD instead route
+// through sglang-native HiCache or, once
+// `docs/design-docs/kvbm-rocm-build.md` PR #4 lands, a HIP-backed
+// TransferContext living in this module. kvbm-py3 does not reference
+// v2 types so the Python ABI is unaffected by this gate.
+#[cfg(feature = "block-manager-cuda")]
 pub mod v2;
 
 // dynamo rt integration

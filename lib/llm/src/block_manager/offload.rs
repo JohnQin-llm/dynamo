@@ -38,6 +38,8 @@ use super::block::{
     transfer::{PoolConfig, TransferContext},
 };
 use super::pool::{BlockPool, BlockPoolError};
+// `Cuda` is re-exported from storage::cuda on cuda builds; on rocm builds
+// storage.rs aliases `Hip` → `Cuda` so the name resolves either way.
 use super::storage::{Cuda, Storage};
 use super::{DeviceStorage, DiskStorage, KvManagerModelConfig, PinnedStorage};
 use nixl_sys::Agent as NixlAgent;
@@ -186,6 +188,7 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
             bypass_cpu_mem: config.bypass_cpu_mem,
         });
 
+        #[cfg(feature = "block-manager-cuda")]
         let cuda_ctx = Cuda::device_or_create(0)?;
 
         let max_concurrent_transfers = max_concurrent_transfers();
@@ -206,6 +209,7 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
         };
 
         // We want cuda offloads to happen in parallel with host onboards, so we need to use a different stream.
+        #[cfg(feature = "block-manager-cuda")]
         let device_offload_transfer_ctx = Arc::new(
             TransferContext::new(
                 config.nixl_agent.clone(),
@@ -221,6 +225,16 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
                     e
                 )
             })?,
+        );
+        // ROCm path: HAL-neutral stub TransferContext; no CUDA stream needed.
+        #[cfg(all(feature = "rocm", not(feature = "block-manager-cuda")))]
+        let device_offload_transfer_ctx = Arc::new(
+            TransferContext::new(
+                config.nixl_agent.clone(),
+                config.async_rt_handle.clone(),
+                Some(pool_config.clone()),
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to create offload transfer context (ROCm): {}", e))?,
         );
 
         // Device -> Host offload
@@ -254,6 +268,7 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
         )?
         .detach();
 
+        #[cfg(feature = "block-manager-cuda")]
         let transfer_ctx = Arc::new(
             TransferContext::new(
                 config.nixl_agent.clone(),
@@ -267,6 +282,15 @@ impl<Locality: LocalityProvider + 'static, Metadata: BlockMetadata>
                     e
                 )
             })?,
+        );
+        #[cfg(all(feature = "rocm", not(feature = "block-manager-cuda")))]
+        let transfer_ctx = Arc::new(
+            TransferContext::new(
+                config.nixl_agent.clone(),
+                config.async_rt_handle.clone(),
+                Some(pool_config),
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to create transfer context (ROCm): {}", e))?,
         );
 
         // Host -> Disk offload

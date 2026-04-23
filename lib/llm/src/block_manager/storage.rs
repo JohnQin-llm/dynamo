@@ -66,6 +66,7 @@
 //! - [`StorageAllocator`] - Factory for creating storage instances
 
 pub mod arena;
+#[cfg(feature = "block-manager-cuda")]
 pub mod cuda;
 pub mod disk;
 #[cfg(feature = "rocm")]
@@ -74,10 +75,22 @@ pub mod nixl;
 pub mod object;
 pub mod torch;
 
+#[cfg(feature = "block-manager-cuda")]
 pub use cuda::*;
 pub use disk::*;
 #[cfg(feature = "rocm")]
 pub use hip::*;
+// Under a pure-ROCm build, re-export the HIP backend under the CUDA-flavored
+// names that downstream code (offload.rs, state.rs, distributed/worker.rs,
+// block/transfer.rs, storage/torch.rs) expects. The two sets of types are
+// API-equivalent for everything except the context-provider (which is
+// handled separately via `HipContextProivder`).
+#[cfg(all(feature = "rocm", not(feature = "block-manager-cuda")))]
+pub use hip::{
+    Hip as Cuda, HipDeviceAllocator as DeviceAllocator,
+    HipDeviceStorage as DeviceStorage, HipPinnedAllocator as PinnedAllocator,
+    HipPinnedStorage as PinnedStorage,
+};
 pub use object::ObjectStorage;
 use torch::*;
 
@@ -143,6 +156,7 @@ pub enum StorageError {
     #[error("Storage operation failed: {0}")]
     OperationFailed(String),
 
+    #[cfg(feature = "block-manager-cuda")]
     #[error("CUDA error: {0}")]
     Cuda(#[from] cudarc::driver::DriverError),
 
@@ -164,6 +178,7 @@ impl From<dynamo_memory::StorageError> for StorageError {
         match e {
             dynamo_memory::StorageError::AllocationFailed(s) => StorageError::AllocationFailed(s),
             dynamo_memory::StorageError::OperationFailed(s) => StorageError::OperationFailed(s),
+            #[cfg(feature = "block-manager-cuda")]
             dynamo_memory::StorageError::Cuda(e) => StorageError::Cuda(e),
             dynamo_memory::StorageError::Nixl(e) => StorageError::NixlError(e),
             e => StorageError::OperationFailed(e.to_string()),

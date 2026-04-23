@@ -3,16 +3,22 @@
 
 use super::*;
 
+#[cfg(feature = "block-manager-cuda")]
 use cudarc::driver::{CudaEvent, CudaStream, sys::CUevent_flags};
 use nixl_sys::Agent as NixlAgent;
 
 use anyhow::Result;
+#[cfg(feature = "block-manager-cuda")]
 use dynamo_memory::pool::CudaMemPool;
 use dynamo_runtime::utils::pool::{Returnable, SyncPool, SyncPoolItem};
 use std::sync::Arc;
+#[cfg(feature = "block-manager-cuda")]
 use std::thread::JoinHandle;
 use tokio::runtime::Handle;
-use tokio::sync::{mpsc, oneshot};
+#[cfg(feature = "block-manager-cuda")]
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+#[cfg(feature = "block-manager-cuda")]
 use tokio_util::sync::CancellationToken;
 
 // ============================================================================
@@ -40,11 +46,15 @@ impl Returnable for PinnedBuffer {
 impl Drop for PinnedBuffer {
     fn drop(&mut self) {
         tracing::debug!(
-            "Dropping pinned buffer {} ({}KB) - freeing CUDA pinned memory",
+            "Dropping pinned buffer {} ({}KB) - freeing pinned memory",
             self.id,
             self.size / 1024
         );
 
+        // PinnedBuffer is only ever constructed via the CUDA-backed memory
+        // pool path inside TransferContext; ROCm builds don't allocate
+        // cudarc-managed pinned memory so there is nothing to free here.
+        #[cfg(feature = "block-manager-cuda")]
         unsafe {
             if let Err(e) = cudarc::driver::result::free_host(self.ptr as *mut std::ffi::c_void) {
                 tracing::error!(
@@ -170,6 +180,7 @@ pub struct PoolConfig {
     pub num_layers: usize,
 }
 
+#[cfg(feature = "block-manager-cuda")]
 pub struct TransferContext {
     nixl_agent: Arc<Option<NixlAgent>>,
     stream: Arc<CudaStream>,
@@ -186,6 +197,7 @@ pub struct TransferContext {
     cancel_token: CancellationToken,
 }
 
+#[cfg(feature = "block-manager-cuda")]
 impl TransferContext {
     pub fn new(
         nixl_agent: Arc<Option<NixlAgent>>,
@@ -355,6 +367,7 @@ impl TransferContext {
     }
 }
 
+#[cfg(feature = "block-manager-cuda")]
 impl Drop for TransferContext {
     fn drop(&mut self) {
         self.cancel_token.cancel();
@@ -366,6 +379,61 @@ impl Drop for TransferContext {
     }
 }
 
+/// ROCm stub `TransferContext`. The v1 data-plane is CUDA-only; on a
+/// pure-ROCm build the struct exists so downstream type signatures
+/// (`block/data/logical.rs`, `block/locality.rs`, `distributed/worker.rs`)
+/// continue to compile. Callers that hit the CUDA-specific arms of
+/// `TransferStrategy` error out at runtime, which is safe because those
+/// arms are never selected by the HIP storage backend. Actual data
+/// movement on ROCm routes through sglang-native HiCache or
+/// `v2/physical/transfer/executor/hip.rs`. See
+/// `docs/design-docs/kvbm-rocm-build.md` for the full trait refactor plan.
+#[cfg(all(feature = "rocm", not(feature = "block-manager-cuda")))]
+pub struct TransferContext {
+    nixl_agent: Arc<Option<NixlAgent>>,
+    async_rt_handle: Handle,
+}
+
+#[cfg(all(feature = "rocm", not(feature = "block-manager-cuda")))]
+impl TransferContext {
+    pub fn new(
+        nixl_agent: Arc<Option<NixlAgent>>,
+        async_rt_handle: Handle,
+        _config: Option<PoolConfig>,
+    ) -> Result<Self, anyhow::Error> {
+        Ok(Self {
+            nixl_agent,
+            async_rt_handle,
+        })
+    }
+
+    pub fn nixl_agent(&self) -> Arc<Option<NixlAgent>> {
+        self.nixl_agent.clone()
+    }
+
+    pub fn async_rt_handle(&self) -> &Handle {
+        &self.async_rt_handle
+    }
+
+    pub fn cuda_event(&self, _tx: oneshot::Sender<()>) -> Result<(), TransferError> {
+        Err(TransferError::ExecutionError(
+            "cuda_event: unavailable on ROCm build; route transfers through sglang-native \
+             HiCache or the v2 physical HIP executor"
+                .into(),
+        ))
+    }
+
+    pub fn acquire_resources_for_transfer_sync(
+        &self,
+        _size: usize,
+    ) -> Result<SyncPoolItem<PinnedBuffer>, TransferError> {
+        Err(TransferError::ExecutionError(
+            "acquire_resources_for_transfer_sync: unavailable on ROCm build".into(),
+        ))
+    }
+}
+
+#[cfg(feature = "block-manager-cuda")]
 pub mod v2 {
     use super::*;
 

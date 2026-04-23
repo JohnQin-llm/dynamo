@@ -23,14 +23,20 @@ testing-nixl = ["dep:nixl-sys", "dynamo-memory/testing-nixl"]
 testing-etcd = []
 # Forward the NVTX feature to dynamo-runtime (build with --features nvtx or dynamo-llm/nvtx)
 nvtx = ["dynamo-runtime/nvtx"]
-block-manager = ["dep:nixl-sys", "dep:cudarc", "dep:nix", "dep:aligned-vec"]
-nccl = ["dep:cudarc", "cudarc/nccl"]  # Enable NCCL collective operations
+# block-manager: HAL-neutral core (pools, layouts, scheduler). Default-enables
+# the CUDA backend via `block-manager-cuda` so existing consumers see no
+# behaviour change. For a pure-ROCm binary use:
+#   cargo build --no-default-features --features rocm
+# which activates `block-manager` + `rocm` without `block-manager-cuda`.
+block-manager = ["dep:nixl-sys", "dep:nix", "dep:aligned-vec", "block-manager-cuda"]
+block-manager-cuda = ["dep:cudarc"]  # cuda.rs + cudarc-backed Device types
+nccl = ["block-manager-cuda", "cudarc/nccl"]  # NCCL (NVIDIA) collective ops
 block-manager-bench = ["block-manager", "testing-full", "dep:clap", "dep:indicatif"]
 cuda = ["dep:cudarc"]
-# ROCm/HIP path: enables the HIP backend in the block_manager storage,
-# block transfer, and v2 physical transfer executor/notifications paths.
-# Propagates `rocm` down to dynamo-memory so its GPU HAL exposes HipBackend.
-rocm = ["dynamo-memory/rocm"]
+# ROCm/HIP path: mutually exclusive with block-manager-cuda. Enables HIP
+# backend in block_manager storage, transfer, and v2 executor/notifications.
+# See docs/design-docs/kvbm-rocm-build.md.
+rocm = ["dep:nixl-sys", "dep:nix", "dep:aligned-vec", "dynamo-memory/rocm"]
 integration = ["dynamo-runtime/integration"]
 media-ffmpeg = ["dep:video-rs", "dep:ffmpeg-next", "dep:memfile"]
 bench = ["dynamo-kv-router/bench"]

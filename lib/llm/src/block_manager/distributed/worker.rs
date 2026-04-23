@@ -139,6 +139,7 @@ async fn perform_allocation_and_build_handler(
         num_outer_components: device_layout.config().outer_dim,
         num_layers: device_layout.config().num_layers,
     };
+    #[cfg(feature = "block-manager-cuda")]
     let transfer_context = Arc::new(
         TransferContext::new(
             Arc::new(Some(agent)),
@@ -156,6 +157,21 @@ async fn perform_allocation_and_build_handler(
                 device_id
             )
         })?,
+    );
+
+    // ROCm path: construct the HAL-neutral stub TransferContext. No CUDA
+    // stream or memory pool is needed because data-plane transfers on ROCm
+    // route through sglang-native HiCache or the v2 physical HIP executor.
+    #[cfg(all(feature = "rocm", not(feature = "block-manager-cuda")))]
+    let transfer_context = Arc::new(
+        TransferContext::new(Arc::new(Some(agent)), Handle::current(), Some(pool_config))
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to create transfer context (ROCm) for worker {}: {}",
+                    worker_id,
+                    e
+                )
+            })?,
     );
 
     // device - always allocated on all ranks

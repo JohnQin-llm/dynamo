@@ -69,9 +69,13 @@ pub use nixl_sys::{
 use derive_getters::Getters;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "block-manager-cuda")]
+use super::{CudaContextProivder, DeviceStorage, PinnedStorage};
+#[cfg(all(feature = "rocm", not(feature = "block-manager-cuda")))]
+use super::hip::{HipDeviceStorage as DeviceStorage, HipPinnedStorage as PinnedStorage};
 use super::{
-    CudaContextProivder, DeviceStorage, DiskStorage, PinnedStorage, RegistationHandle,
-    RegisterableStorage, Remote, Storage, StorageError, StorageType, SystemStorage,
+    DiskStorage, RegistationHandle, RegisterableStorage, Remote, Storage, StorageError,
+    StorageType, SystemStorage,
 };
 
 /// NIXL remote descriptor
@@ -363,6 +367,7 @@ impl MemoryRegion for DeviceStorage {
     }
 }
 
+#[cfg(feature = "block-manager-cuda")]
 impl NixlDescriptor for DeviceStorage {
     fn mem_type(&self) -> MemType {
         MemType::Vram
@@ -370,6 +375,20 @@ impl NixlDescriptor for DeviceStorage {
 
     fn device_id(&self) -> u64 {
         CudaContextProivder::cuda_context(self).cu_device() as u64
+    }
+}
+
+// HIP device storage — mirror of the CUDA impl above. `HipDeviceStorage`
+// stores its device_id directly (no per-context provider needed).
+#[cfg(all(feature = "rocm", not(feature = "block-manager-cuda")))]
+impl NixlDescriptor for DeviceStorage {
+    fn mem_type(&self) -> MemType {
+        MemType::Vram
+    }
+
+    fn device_id(&self) -> u64 {
+        // HipDeviceStorage.device_id() returns i32
+        <DeviceStorage>::device_id(self) as u64
     }
 }
 

@@ -35,7 +35,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         logging::init();
     }
 
-    #[cfg(feature = "block-manager")]
+    #[cfg(any(feature = "block-manager", feature = "rocm"))]
     block_manager::add_to_module(m)?;
 
     Ok(())

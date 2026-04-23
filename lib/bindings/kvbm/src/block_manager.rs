@@ -26,6 +26,7 @@ pub fn add_to_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<BlockManager>()?;
     m.add_class::<distributed::KvbmWorker>()?;
     m.add_class::<distributed::KvbmLeader>()?;
+    m.add_class::<distributed::PyLayoutType>()?;
     m.add_class::<controller::BlockManagerClient>()?;
     m.add_class::<controller::BlockPoolStatus>()?;
     m.add_class::<controller::ResetBlocksResponse>()?;

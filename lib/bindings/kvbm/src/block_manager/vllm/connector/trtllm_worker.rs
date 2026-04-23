@@ -13,6 +13,7 @@ use super::*;
 #[cfg(feature = "nccl")]
 use crate::block_manager::distributed::PyNcclCommRef;
 use crate::block_manager::distributed::{get_leader_zmq_ack_url, get_leader_zmq_pub_url};
+#[cfg(feature = "block-manager-cuda")]
 use crate::block_manager::vllm::connector::worker::event_sync_blocking;
 use crate::{block_manager::distributed::VllmTensor, to_pyerr};
 use dynamo_runtime::DistributedRuntime;
@@ -360,6 +361,7 @@ impl Worker for KvConnectorWorker {
             // block on the the completion of the last layer
             // todo(ryan): capture the context, pass this to the scheduler to do the await on another thread
             // or put the event on a stream and use stream waits to keep it all on device.
+            #[cfg(feature = "block-manager-cuda")]
             event_sync_blocking(self.layer_events[self.layers_complete - 1]);
             if let Err(e) = self.execute_offload_operations() {
                 tracing::error!("Failed to execute offload operations: {}", e);
@@ -537,7 +539,10 @@ impl Worker for KvConnectorWorker {
         // Use std::thread since we may be in a subprocess without tokio runtime
         std::thread::spawn(move || {
             // Block this thread until event completes (doesn't block main thread)
+            #[cfg(feature = "block-manager-cuda")]
             event_sync_blocking(event);
+            #[cfg(not(feature = "block-manager-cuda"))]
+            let _ = event;
 
             // Send operations to scheduler
             for op in operations {
